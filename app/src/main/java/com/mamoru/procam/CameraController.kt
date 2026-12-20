@@ -84,7 +84,12 @@ data class CameraUiState(
     val capturing: Boolean = false,
     val message: String? = null,
     val messageId: Long = 0,
+    val showHistogram: Boolean = false,
+    val histogram: Histogram? = null,
 )
+
+/** 赤・緑・青のヒストグラム（64 区間、いちばん高い山を 1 とする） */
+class Histogram(val red: FloatArray, val green: FloatArray, val blue: FloatArray)
 
 /**
  * Camera2 でカメラを動かす。自動は使わず、起動直後にカメラが測った値で固定し、
@@ -278,6 +283,10 @@ class CameraController(private val context: Context) {
 
     fun setFocus(diopters: Float) = updateManual { it.copy(focus = diopters) }
 
+    fun setShowHistogram(show: Boolean) {
+        _state.update { it.copy(showHistogram = show, histogram = null) }
+    }
+
     fun setFormat(format: CaptureFormat) {
         if (format.raw && !_state.value.capabilities.raw) {
             message("このカメラは RAW に対応していません。")
@@ -396,6 +405,13 @@ class CameraController(private val context: Context) {
         val buffer = plane.buffer
         val width = image.width
         val height = image.height
+        val withHistogram = _state.value.showHistogram
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+        val bins = 64
+        val red = IntArray(bins)
+        val green = IntArray(bins)
+        val blue = IntArray(bins)
         var all = 0.0
         var allCount = 0
         var center = 0.0
@@ -410,12 +426,32 @@ class CameraController(private val context: Context) {
                 if (x in width / 4 until width * 3 / 4 && y in height / 4 until height * 3 / 4) {
                     center += linear; centerCount++
                 }
+                if (withHistogram) {
+                    // 色の情報（U・V）は縦横半分の大きさなので、位置も半分にする
+                    val u = (uPlane.buffer.get((y / 2) * uPlane.rowStride + (x / 2) * uPlane.pixelStride).toInt() and 0xFF) - 128
+                    val v = (vPlane.buffer.get((y / 2) * vPlane.rowStride + (x / 2) * vPlane.pixelStride).toInt() and 0xFF) - 128
+                    val l = luma * 255
+                    fun bin(value: Double) = (value.coerceIn(0.0, 255.0) * bins / 256).toInt()
+                    red[bin(l + 1.402 * v)]++
+                    green[bin(l - 0.344 * u - 0.714 * v)]++
+                    blue[bin(l + 1.772 * u)]++
+                }
             }
         }
         if (allCount == 0 || centerCount == 0) return
         val value = 0.75 * center / centerCount + 0.25 * all / allCount
         val offset = (ln(max(value, 0.0001) / 0.18) / ln(2.0)).toFloat()
-        _state.update { it.copy(meter = offset) }
+        val histogram = if (withHistogram) histogram(red, green, blue) else null
+        _state.update { it.copy(meter = offset, histogram = histogram) }
+    }
+
+    private fun histogram(red: IntArray, green: IntArray, blue: IntArray): Histogram? {
+        // 両端（白飛び・黒つぶれ）の山で全体がつぶれないよう、内側の最大値でそろえる
+        val inner = 1 until red.size - 1
+        val peak = inner.maxOf { maxOf(red[it], green[it], blue[it]) }
+        if (peak == 0) return null
+        fun normalize(values: IntArray) = FloatArray(values.size) { minOf(values[it].toFloat() / peak, 1f) }
+        return Histogram(normalize(red), normalize(green), normalize(blue))
     }
 
     // ---- 撮影

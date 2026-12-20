@@ -133,6 +133,21 @@ private fun CameraScreen(
                     }
                     .padding(horizontal = 10.dp, vertical = 5.dp),
             )
+            Spacer(Modifier.weight(1f))
+            // ヒストグラムのオンオフ
+            Text(
+                "ヒストグラム",
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .background(
+                        if (state.showHistogram) Color.White.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.12f),
+                        RoundedCornerShape(50),
+                    )
+                    .clickable { controller.setShowHistogram(!state.showHistogram) }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            )
         }
 
         // プレビュー（センサーと同じ 3:4）
@@ -158,6 +173,10 @@ private fun CameraScreen(
                     color = Color.White,
                     modifier = Modifier.align(Alignment.Center),
                 )
+            }
+
+            state.histogram?.let { histogram ->
+                HistogramView(histogram, Modifier.align(Alignment.TopStart).padding(10.dp))
             }
 
             // マニュアルパネル（プレビューの下側に重ねる）
@@ -292,6 +311,30 @@ private fun Info(title: String, value: String) {
         Text(title, color = Color.White.copy(alpha = 0.6f), fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.size(6.dp))
         Text(value, color = Color.White, fontSize = 13.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/** 赤・緑・青を重ねたヒストグラム。左が暗く、右が明るい */
+@Composable
+private fun HistogramView(histogram: Histogram, modifier: Modifier = Modifier) {
+    Canvas(
+        modifier.size(width = 140.dp, height = 70.dp)
+            .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+            .padding(4.dp),
+    ) {
+        fun channel(values: FloatArray, color: Color) {
+            val path = androidx.compose.ui.graphics.Path()
+            val step = size.width / (values.size - 1)
+            path.moveTo(0f, size.height)
+            values.forEachIndexed { i, v -> path.lineTo(i * step, size.height * (1 - v)) }
+            path.lineTo(size.width, size.height)
+            path.close()
+            // 色を足し合わせて重ねる（3 色が重なると白になる）
+            drawPath(path, color.copy(alpha = 0.7f), blendMode = androidx.compose.ui.graphics.BlendMode.Plus)
+        }
+        channel(histogram.red, Color(0xFFFF3B30))
+        channel(histogram.green, Color(0xFF34C759))
+        channel(histogram.blue, Color(0xFF0A84FF))
     }
 }
 
