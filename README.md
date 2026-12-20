@@ -8,6 +8,10 @@
 
 iPhone 版：[fuben-camera-ios](https://github.com/kamemamo/fuben-camera-ios)
 
+<img src="docs/screenshot.png" width="300" alt="撮影画面：プレビューの下に露出計・F値と EV・ISO などの項目。タップした所に、測った明るさとゾーンの札が出ている">
+
+タップした所で明るさを測り、+1.8 段・ゾーン VII と出ているところです。
+
 ## できること
 
 ### 露出
