@@ -43,7 +43,11 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /** 保存形式 */
-enum class CaptureFormat(val title: String) { JPEG("JPEG"), RAW_JPEG("RAW+JPEG") }
+enum class CaptureFormat(val title: String, val jpeg: Boolean, val raw: Boolean) {
+    JPEG("JPEG", jpeg = true, raw = false),
+    RAW("RAW", jpeg = false, raw = true),
+    RAW_JPEG("RAW+JPEG", jpeg = true, raw = true),
+}
 
 /** カメラでできること */
 data class Capabilities(
@@ -116,6 +120,8 @@ class CameraController(private val context: Context) {
     private var pendingRawResult: TotalCaptureResult? = null
     private var pendingRawImage: Image? = null
     private var pendingName = ""
+    /** 撮影中のファイルのうち、まだ保存していない数 */
+    private var pendingFiles = 0
     private var lastMeterTime = 0L
 
     private var deviceRotation = 0
@@ -273,7 +279,7 @@ class CameraController(private val context: Context) {
     fun setFocus(diopters: Float) = updateManual { it.copy(focus = diopters) }
 
     fun setFormat(format: CaptureFormat) {
-        if (format == CaptureFormat.RAW_JPEG && !_state.value.capabilities.raw) {
+        if (format.raw && !_state.value.capabilities.raw) {
             message("このカメラは RAW に対応していません。")
             return
         }
@@ -417,10 +423,13 @@ class CameraController(private val context: Context) {
     fun capture() = handler.post {
         val s = session ?: return@post
         val camera = device ?: return@post
-        val jpeg = jpegReader ?: return@post
-        val withRaw = _state.value.format == CaptureFormat.RAW_JPEG && rawReader != null
+        if (pendingFiles > 0) return@post
+        val format = _state.value.format
+        val withRaw = format.raw && rawReader != null
+        // RAW だけを選んでいても、RAW を使えないカメラでは JPEG で撮る
+        val withJpeg = format.jpeg || !withRaw
         val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
-        builder.addTarget(jpeg.surface)
+        if (withJpeg) jpegReader?.surface?.let(builder::addTarget)
         if (withRaw) rawReader?.surface?.let(builder::addTarget)
         applyManual(builder)
         builder.set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation())
@@ -428,6 +437,7 @@ class CameraController(private val context: Context) {
 
         pendingName = "ProCam_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         pendingRawResult = null
+        pendingFiles = (if (withJpeg) 1 else 0) + (if (withRaw) 1 else 0)
         _state.update { it.copy(capturing = true) }
         s.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(
@@ -443,6 +453,8 @@ class CameraController(private val context: Context) {
                 session: CameraCaptureSession, request: CaptureRequest,
                 failure: android.hardware.camera2.CaptureFailure,
             ) {
+                pendingFiles = 0
+                pendingRawImage?.close(); pendingRawImage = null
                 _state.update { it.copy(capturing = false) }
                 message("撮影に失敗しました。")
             }
@@ -459,7 +471,7 @@ class CameraController(private val context: Context) {
         val buffer = image.planes[0].buffer
         val bytes = ByteArray(buffer.remaining()).also(buffer::get)
         val saved = save("$pendingName.jpg", "image/jpeg") { it.write(bytes) }
-        _state.update { it.copy(capturing = false) }
+        fileSaved()
         if (!saved) message("JPEG を保存できませんでした。")
     }
 
@@ -477,7 +489,14 @@ class CameraController(private val context: Context) {
         } finally {
             image.close()
         }
+        fileSaved()
         if (!saved) message("RAW（DNG）を保存できませんでした。")
+    }
+
+    /** 撮ったファイルを 1 つ保存し終えた。全部そろったらシャッターを戻す */
+    private fun fileSaved() {
+        pendingFiles = max(pendingFiles - 1, 0)
+        if (pendingFiles == 0) _state.update { it.copy(capturing = false) }
     }
 
     private fun exifOrientation(degrees: Int) = when (degrees) {

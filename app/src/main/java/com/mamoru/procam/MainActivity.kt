@@ -118,7 +118,7 @@ private fun CameraScreen(
             Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val raw = state.format == CaptureFormat.RAW_JPEG
+            val raw = state.format.raw
             Text(
                 state.format.title,
                 color = if (raw) Color.Black else Color.White,
@@ -127,7 +127,9 @@ private fun CameraScreen(
                 modifier = Modifier
                     .background(if (raw) Color.Yellow else Color.White.copy(alpha = 0.15f), RoundedCornerShape(50))
                     .clickable {
-                        controller.setFormat(if (raw) CaptureFormat.JPEG else CaptureFormat.RAW_JPEG)
+                        // JPEG → RAW → RAW+JPEG の順に切り替える（RAW を使えないカメラでは JPEG のまま）
+                        val all = CaptureFormat.entries
+                        controller.setFormat(all[(all.indexOf(state.format) + 1) % all.size])
                     }
                     .padding(horizontal = 10.dp, vertical = 5.dp),
             )
