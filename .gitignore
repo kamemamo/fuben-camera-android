@@ -7,3 +7,8 @@ local.properties
 captures/
 .externalNativeBuild/
 .cxx/
+
+# リリース用の署名の鍵とパスワード（公開しない）
+keystore.properties
+*.jks
+*.keystore

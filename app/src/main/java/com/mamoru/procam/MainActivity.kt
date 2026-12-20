@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -119,7 +120,8 @@ private fun CameraScreen(
         state.message?.let { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }
     }
 
-    Column(Modifier.fillMaxSize().background(Color.Black)) {
+    // 画面の端まで広がるので（対象 SDK 35 以上）、状態表示とナビゲーションのバーのぶん内側に置く
+    Column(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
         // 上のバー：保存形式
         Row(
             Modifier.fillMaxWidth().height(40.dp).padding(horizontal = 16.dp),
