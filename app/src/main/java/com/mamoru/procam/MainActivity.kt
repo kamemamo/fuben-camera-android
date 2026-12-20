@@ -115,7 +115,7 @@ private fun CameraScreen(
     Column(Modifier.fillMaxSize().background(Color.Black)) {
         // 上のバー：保存形式
         Row(
-            Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 16.dp),
+            Modifier.fillMaxWidth().height(40.dp).padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val raw = state.format.raw
@@ -134,6 +134,8 @@ private fun CameraScreen(
                     .padding(horizontal = 10.dp, vertical = 5.dp),
             )
             Spacer(Modifier.weight(1f))
+            FlipButton(state, controller)
+            Spacer(Modifier.size(8.dp))
             // ヒストグラムのオンオフ
             Text(
                 "ヒストグラム",
@@ -179,33 +181,79 @@ private fun CameraScreen(
                 HistogramView(histogram, Modifier.align(Alignment.TopStart).padding(10.dp))
             }
 
-            // マニュアルパネル（プレビューの下側に重ねる）
-            Column(
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                    .background(Color.Black.copy(alpha = 0.55f)).padding(vertical = 6.dp),
-            ) {
-                ExposureMeter(state.meter)
-                InfoRow(state)
-                selected?.let { Dial(it, state, controller) }
-                Row(Modifier.fillMaxWidth()) {
-                    Control.entries.forEach { control ->
-                        Chip(control, state, selected == control, Modifier.weight(1f)) {
-                            selected = if (selected == control) null else control
-                        }
-                    }
-                }
-            }
+            // 写真に被るのは、同じ向きのレンズが 2 つ以上あるときのレンズの切り替えだけにする
+            LensSelector(state, controller, Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp))
         }
 
+        // マニュアルパネル（プレビューとシャッターのあいだの黒い所に詰めて置く）
+        ExposureMeter(state.meter)
+        InfoRow(state)
         Spacer(Modifier.weight(1f))
+        selected?.let { Dial(it, state, controller) }
 
-        // シャッター
-        Box(Modifier.fillMaxWidth().padding(bottom = 24.dp), contentAlignment = Alignment.Center) {
+        // 4 つの項目をシャッターの左右に 2 つずつ置く
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val chip = @Composable { control: Control ->
+                Chip(control, state, selected == control, Modifier.weight(1f)) {
+                    selected = if (selected == control) null else control
+                }
+            }
+            chip(Control.ISO)
+            chip(Control.SHUTTER)
             Box(
-                Modifier.size(76.dp).border(4.dp, Color.White, CircleShape).padding(7.dp)
+                Modifier.padding(horizontal = 6.dp).size(64.dp).border(4.dp, Color.White, CircleShape).padding(6.dp)
                     .background(if (state.capturing) Color.Gray else Color.White, CircleShape)
                     .clickable(enabled = permitted && !state.capturing) { controller.capture() },
             )
+            chip(Control.WB)
+            chip(Control.FOCUS)
+        }
+    }
+}
+
+/** 背面と前面を切り替える。切り替える先がなければ何も出さない */
+@Composable
+private fun FlipButton(state: CameraUiState, controller: CameraController) {
+    val current = state.lenses.firstOrNull { it.id == state.lensId }
+    val target = state.lenses.firstOrNull { current != null && it.front != current.front }
+    if (target == null) return
+    Text(
+        if (target.front) "前面へ" else "背面へ",
+        color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+        modifier = Modifier
+            .background(Color.White.copy(alpha = 0.12f), RoundedCornerShape(50))
+            .clickable(enabled = !state.capturing) { controller.selectLens(target.id) }
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+    )
+}
+
+/** 同じ向きのレンズの切り替え（iPhone 版の 0.5・1・2 と同じ）。1 つしかなければ出さない */
+@Composable
+private fun LensSelector(state: CameraUiState, controller: CameraController, modifier: Modifier) {
+    val current = state.lenses.firstOrNull { it.id == state.lensId } ?: return
+    val lenses = state.lenses.filter { it.front == current.front }
+    if (lenses.size < 2) return
+    Row(
+        modifier.background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(50)).padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        lenses.forEach { lens ->
+            val selected = lens.id == current.id
+            Box(
+                Modifier.size(38.dp)
+                    .background(if (selected) Color.White.copy(alpha = 0.25f) else Color.Transparent, CircleShape)
+                    .clickable(enabled = !selected && !state.capturing) { controller.selectLens(lens.id) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    lens.label,
+                    color = if (selected) Color.Yellow else Color.White,
+                    fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                )
+            }
         }
     }
 }
@@ -251,7 +299,7 @@ private fun Dial(control: Control, state: CameraUiState, controller: CameraContr
     val caps = state.capabilities
     val m = state.manual
     val colors = SliderDefaults.colors(thumbColor = Color.Yellow, activeTrackColor = Color.White, inactiveTrackColor = Color.White.copy(alpha = 0.3f))
-    val modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+    val modifier = Modifier.fillMaxWidth().height(40.dp).padding(horizontal = 16.dp)
     when (control) {
         Control.ISO -> {
             val stops = caps.isoStops
@@ -349,23 +397,24 @@ private fun ExposureMeter(offset: Float?) {
         over -> Color.Red
         else -> Color.Yellow
     }
-    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.size(width = 84.dp, height = 52.dp)) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.size(width = 84.dp, height = 40.dp)) {
             Text(
                 when { offset == null -> "測光中"; correct -> "適正"; value > 0 -> "明るい"; else -> "暗い" },
-                color = color, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+                color = color, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, lineHeight = 12.sp,
             )
             Text(
                 if (offset == null) "--" else if (correct) "±0.0" else "%+.1f".format(value),
-                color = color, fontSize = 24.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold,
+                color = color, fontSize = 20.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold,
+                lineHeight = 24.sp,
             )
         }
-        Canvas(Modifier.weight(1f).height(36.dp)) {
+        Canvas(Modifier.weight(1f).height(28.dp)) {
             val inset = 12.dp.toPx()
             val width = size.width - inset * 2
             fun x(v: Float) = inset + (v + 3f) / 6f * width
-            val top = 4.dp.toPx()
-            val bar = 14.dp.toPx()
+            val top = 3.dp.toPx()
+            val bar = 12.dp.toPx()
             drawRoundRect(Color.White.copy(alpha = 0.14f), topLeft = Offset(inset, top),
                 size = androidx.compose.ui.geometry.Size(width, bar))
             val clamped = value.coerceIn(-3f, 3f)

@@ -21,6 +21,7 @@ import android.hardware.camera2.params.SessionConfiguration
 import android.media.ExifInterface
 import android.media.Image
 import android.media.ImageReader
+import android.media.MediaActionSound
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -75,7 +76,12 @@ data class ManualSettings(
     val focus: Float? = null,
 )
 
+/** アプリから使えるカメラ（レンズ）。label は背面なら「1×」のような倍率、前面なら「前面」 */
+data class Lens(val id: String, val front: Boolean, val label: String, val ratio: Float)
+
 data class CameraUiState(
+    val lenses: List<Lens> = emptyList(),
+    val lensId: String? = null,
     val capabilities: Capabilities = Capabilities(),
     val manual: ManualSettings = ManualSettings(),
     /** 露出計：18% グレーに写る明るさを 0 として、何段明るいか */
@@ -106,6 +112,11 @@ class CameraController(private val context: Context) {
     val state: StateFlow<CameraUiState> = _state
 
     private var cameraId: String? = null
+    /** 次に開くカメラ（レンズを切り替えたとき） */
+    private var requestedId: String? = null
+    private var texture: SurfaceTexture? = null
+    /** 開いている途中で切り替えたとき、古い方を閉じるための番号 */
+    private var openGeneration = 0
     private var characteristics: CameraCharacteristics? = null
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
@@ -129,6 +140,9 @@ class CameraController(private val context: Context) {
     private var pendingFiles = 0
     private var lastMeterTime = 0L
 
+    /** シャッター音（標準のカメラと同じ音。消す設定は付けない） */
+    private val shutterSound = MediaActionSound().apply { load(MediaActionSound.SHUTTER_CLICK) }
+
     private var deviceRotation = 0
     private val orientationListener = object : OrientationEventListener(context) {
         override fun onOrientationChanged(orientation: Int) {
@@ -142,7 +156,19 @@ class CameraController(private val context: Context) {
     /** プレビューの SurfaceTexture ができたら呼ぶ */
     fun start(texture: SurfaceTexture) {
         orientationListener.enable()
-        handler.post { open(texture) }
+        handler.post {
+            this.texture = texture
+            open(texture)
+        }
+    }
+
+    /** レンズを切り替える。ISO・SS は新しいレンズで使える段階に合わせ、WB の基準とピントは測り直す */
+    fun selectLens(id: String) = handler.post {
+        if (id == cameraId) return@post
+        val tex = texture ?: return@post
+        close()
+        requestedId = id
+        open(tex)
     }
 
     fun stop() {
@@ -152,25 +178,48 @@ class CameraController(private val context: Context) {
 
     fun release() {
         stop()
+        shutterSound.release()
         thread.quitSafely()
     }
 
     @SuppressLint("MissingPermission")
     private fun open(texture: SurfaceTexture) {
         if (device != null) return
-        val id = manager.cameraIdList.firstOrNull {
-            manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) ==
-                CameraCharacteristics.LENS_FACING_BACK
-        } ?: manager.cameraIdList.firstOrNull()
+        val lenses = _state.value.lenses.ifEmpty { findLenses() }
+        val id = requestedId?.takeIf { want -> lenses.any { it.id == want } }
+            ?: lenses.firstOrNull { !it.front }?.id
+            ?: lenses.firstOrNull()?.id
         if (id == null) {
             message("使えるカメラが見つかりませんでした。")
             return
         }
         val chars = manager.getCameraCharacteristics(id)
+        val switched = cameraId != null && cameraId != id
         cameraId = id
         characteristics = chars
         val caps = capabilities(chars)
-        _state.update { it.copy(capabilities = caps) }
+        if (switched) {
+            // WB の基準のゲインはレンズごとに違うので測り直す。ピントの範囲も違うので決め直す
+            baseGains = null
+            colorTransform = null
+            lastResult = null
+        }
+        _state.update { s ->
+            val m = s.manual
+            s.copy(
+                lenses = lenses,
+                lensId = id,
+                capabilities = caps,
+                meter = if (switched) null else s.meter,
+                manual = if (!switched) m else m.copy(
+                    iso = m.iso?.let { iso ->
+                        caps.isoStops.getOrNull(ExposureScale.nearestIndex(iso.toDouble(), caps.isoStops.map { it.toDouble() }))
+                    },
+                    shutter = m.shutter?.let { caps.shutterStops.getOrNull(ExposureScale.nearestIndex(it, caps.shutterStops)) },
+                    focus = null,
+                ),
+            )
+        }
 
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
         // プレビューも写真もセンサーと同じ 4:3 にする
@@ -196,8 +245,13 @@ class CameraController(private val context: Context) {
             }
         } else null
 
+        val generation = ++openGeneration
         manager.openCamera(id, executor, object : CameraDevice.StateCallback() {
             override fun onOpened(camera: CameraDevice) {
+                if (generation != openGeneration || previewSurface == null) {
+                    camera.close()
+                    return
+                }
                 device = camera
                 createSession(camera)
             }
@@ -237,6 +291,7 @@ class CameraController(private val context: Context) {
     }
 
     private fun close() {
+        openGeneration++
         session?.close(); session = null
         device?.close(); device = null
         analysisReader?.close(); analysisReader = null
@@ -244,6 +299,32 @@ class CameraController(private val context: Context) {
         rawReader?.close(); rawReader = null
         pendingRawImage?.close(); pendingRawImage = null
         previewSurface?.release(); previewSurface = null
+    }
+
+    /** アプリから開けるカメラを並べる。背面はメインのカメラを 1× とした倍率で呼ぶ */
+    private fun findLenses(): List<Lens> {
+        data class Info(val id: String, val front: Boolean, val equivalent: Float)
+        val infos = manager.cameraIdList.mapNotNull { id ->
+            val chars = manager.getCameraCharacteristics(id)
+            val facing = chars.get(CameraCharacteristics.LENS_FACING) ?: return@mapNotNull null
+            if (facing == CameraCharacteristics.LENS_FACING_EXTERNAL) return@mapNotNull null
+            val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
+            val sensor = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val diagonal = sensor?.let { kotlin.math.hypot(it.width, it.height) } ?: 0f
+            // 35mm 判に直した焦点距離
+            val equivalent = if (diagonal > 0) focal * 43.27f / diagonal else focal
+            Info(id, facing == CameraCharacteristics.LENS_FACING_FRONT, equivalent)
+        }
+        val main = infos.firstOrNull { !it.front }?.equivalent ?: 0f
+        return infos.map { info ->
+            val ratio = if (main > 0) info.equivalent / main else 1f
+            val label = when {
+                info.front -> "前面"
+                abs(ratio - ratio.roundToInt()) < 0.05f -> "${ratio.roundToInt()}×"
+                else -> "%.1f×".format(ratio)
+            }
+            Lens(info.id, info.front, label, ratio)
+        }.sortedWith(compareBy({ it.front }, { it.ratio }))
     }
 
     private fun capabilities(chars: CameraCharacteristics): Capabilities {
@@ -324,22 +405,23 @@ class CameraController(private val context: Context) {
             if (m.iso == null) next = next.copy(iso = currentIsoStop())
             if (m.shutter == null) next = next.copy(shutter = currentShutterStop())
         }
-        if (caps.manualWhiteBalance && m.kelvin == null) {
+        // WB の基準（自動で測ったゲイン）は、まだないときだけ取る。レンズを替えたときも取り直す
+        var baseChanged = false
+        if (caps.manualWhiteBalance && baseGains == null) {
             val gains = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
-            colorTransform = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
             if (gains != null) {
+                colorTransform = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
                 baseGains = gains
                 baseKelvin = (WhiteBalance.kelvin(gains) / 100f).roundToInt() * 100
-                next = next.copy(kelvin = baseKelvin)
+                baseChanged = true
+                if (m.kelvin == null) next = next.copy(kelvin = baseKelvin)
             }
         }
         if (caps.manualFocus && m.focus == null) {
             next = next.copy(focus = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f)
         }
-        if (next != m) {
-            _state.update { it.copy(manual = next) }
-            updatePreview()
-        }
+        if (next != m) _state.update { it.copy(manual = next) }
+        if (next != m || baseChanged) updatePreview()
     }
 
     /** 手動の値をリクエストに入れる。まだ決めていない項目は自動のまま測る */
@@ -476,6 +558,13 @@ class CameraController(private val context: Context) {
         pendingFiles = (if (withJpeg) 1 else 0) + (if (withRaw) 1 else 0)
         _state.update { it.copy(capturing = true) }
         s.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureStarted(
+                session: CameraCaptureSession, request: CaptureRequest, timestamp: Long, frameNumber: Long,
+            ) {
+                // 露光が始まったときに鳴らす
+                shutterSound.play(MediaActionSound.SHUTTER_CLICK)
+            }
+
             override fun onCaptureCompleted(
                 session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult,
             ) {
@@ -497,10 +586,13 @@ class CameraController(private val context: Context) {
         }, handler)
     }
 
-    /** 写真の向き：センサーの向きと、いまの端末の向きを足す（背面カメラ） */
+    /** 写真の向き：センサーの向きと、いまの端末の向きを合わせる（前面カメラは端末の向きを逆に数える） */
     private fun jpegOrientation(): Int {
-        val sensor = characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-        return (sensor + deviceRotation) % 360
+        val chars = characteristics
+        val sensor = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val front = chars?.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+        val rotation = if (front) -deviceRotation else deviceRotation
+        return (sensor + rotation + 360) % 360
     }
 
     private fun saveJpeg(image: Image) {
