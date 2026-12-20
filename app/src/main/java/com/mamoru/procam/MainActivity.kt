@@ -15,6 +15,13 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.platform.LocalDensity
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -177,6 +184,25 @@ private fun CameraScreen(
                 )
             }
 
+            // タップ：WB を選んでいれば白に合わせ、ピントを選んでいればピントを合わせ、ほかは明るさを測る
+            Box(
+                Modifier.fillMaxSize().pointerInput(selected, permitted) {
+                    if (!permitted) return@pointerInput
+                    detectTapGestures { offset ->
+                        val point = PreviewPoint(
+                            (offset.x / size.width).coerceIn(0f, 1f),
+                            (offset.y / size.height).coerceIn(0f, 1f),
+                        )
+                        when (selected) {
+                            Control.WB -> controller.whitePoint(point)
+                            Control.FOCUS -> controller.focusAt(point)
+                            else -> controller.setMeterPoint(point)
+                        }
+                    }
+                },
+            )
+            PreviewMarks(state, controller)
+
             state.histogram?.let { histogram ->
                 HistogramView(histogram, Modifier.align(Alignment.TopStart).padding(10.dp))
             }
@@ -186,7 +212,7 @@ private fun CameraScreen(
         }
 
         // マニュアルパネル（プレビューとシャッターのあいだの黒い所に詰めて置く）
-        ExposureMeter(state.meter)
+        ExposureMeter(state.meter, state.meterMode, controller::cycleMeterMode)
         InfoRow(state)
         Spacer(Modifier.weight(1f))
         selected?.let { Dial(it, state, controller) }
@@ -198,7 +224,14 @@ private fun CameraScreen(
         ) {
             val chip = @Composable { control: Control ->
                 Chip(control, state, selected == control, Modifier.weight(1f)) {
-                    selected = if (selected == control) null else control
+                    val choosing = selected != control
+                    selected = if (choosing) control else null
+                    // 選んだときに、タップでできることを一度だけ知らせる
+                    if (choosing && control == Control.WB) {
+                        Toast.makeText(context, "プレビューの白い所をタップすると、そこを白に合わせます", Toast.LENGTH_SHORT).show()
+                    } else if (choosing && control == Control.FOCUS) {
+                        Toast.makeText(context, "プレビューをタップすると、そこにピントを合わせます", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
             chip(Control.ISO)
@@ -274,7 +307,8 @@ private fun Chip(control: Control, state: CameraUiState, selected: Boolean, modi
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         val alpha = if (available) 1f else 0.35f
-        Text(control.title, color = Color.White.copy(alpha = 0.7f * alpha), fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+        val title = if (control == Control.WB && state.manual.tint != 0) "WB ティント${tintText(state.manual.tint)}" else control.title
+        Text(title, color = Color.White.copy(alpha = 0.7f * alpha), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
         Text(
             valueText(control, state.manual),
             color = Color.White.copy(alpha = alpha),
@@ -345,7 +379,7 @@ private fun InfoRow(state: CameraUiState) {
     val m = state.manual
     val aperture = state.capabilities.aperture
     val settings = if (m.shutter != null && m.iso != null) ExposureScale.settingsEV(aperture, m.shutter, m.iso) else null
-    val scene = if (settings != null && state.meter != null) settings + state.meter else null
+    val scene = state.meter?.takeIf { !it.crushed }?.let { reading -> settings?.plus(reading.offset) }
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
         Info("F値（固定）", if (aperture > 0) "f/%.2g".format(aperture) else "--")
         Info("設定 EV", settings?.let { "%.1f".format(it) } ?: "--")
@@ -386,9 +420,10 @@ private fun HistogramView(histogram: Histogram, modifier: Modifier = Modifier) {
     }
 }
 
-/** 露出計（−3〜+3 EV）。18% グレーに写る明るさが 0 */
+/** 露出計（−3〜+3 EV）。18% グレーに写る明るさが 0。測り方のボタンを押すと次の測り方にする */
 @Composable
-private fun ExposureMeter(offset: Float?) {
+private fun ExposureMeter(reading: MeterReading?, mode: MeterMode, onModeClick: () -> Unit) {
+    val offset = reading?.offset
     val value = offset ?: 0f
     val correct = abs(value) < 1f / 6
     val over = abs(value) > 3
@@ -398,13 +433,29 @@ private fun ExposureMeter(offset: Float?) {
         else -> Color.Yellow
     }
     Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.size(width = 84.dp, height = 40.dp)) {
+        Column(Modifier.size(width = 112.dp, height = 40.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    when { offset == null -> "測光中"; correct -> "適正"; value > 0 -> "明るい"; else -> "暗い" },
+                    color = color, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, lineHeight = 12.sp,
+                )
+                Spacer(Modifier.size(4.dp))
+                Text(
+                    mode.title,
+                    color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold, lineHeight = 11.sp,
+                    modifier = Modifier
+                        .background(Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
+                        .clickable(onClick = onModeClick)
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                )
+            }
             Text(
-                when { offset == null -> "測光中"; correct -> "適正"; value > 0 -> "明るい"; else -> "暗い" },
-                color = color, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, lineHeight = 12.sp,
-            )
-            Text(
-                if (offset == null) "--" else if (correct) "±0.0" else "%+.1f".format(value),
+                when {
+                    reading == null -> "--"
+                    reading.crushed || reading.clipped -> reading.offsetText
+                    correct -> "±0.0"
+                    else -> "%+.1f".format(value)
+                },
                 color = color, fontSize = 20.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold,
                 lineHeight = 24.sp,
             )
@@ -428,6 +479,70 @@ private fun ExposureMeter(offset: Float?) {
                     Offset(tx, top + bar + if (major) 10 else 6), strokeWidth = if (i == 0) 3f else 2f)
             }
             drawLine(Color.White, Offset(x(0f), top - 3), Offset(x(0f), top + bar + 1), strokeWidth = 4f)
+        }
+    }
+}
+
+/** プレビューに重ねる印：測っている点（何段明るいかとゾーン）と、タップした所の印 */
+@Composable
+private fun PreviewMarks(state: CameraUiState, controller: CameraController) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val density = LocalDensity.current
+        val widthPx = with(density) { maxWidth.toPx() }
+        val heightPx = with(density) { maxHeight.toPx() }
+        fun position(p: PreviewPoint, size: Float) =
+            IntOffset((p.x * widthPx - size / 2).roundToInt(), (p.y * heightPx - size / 2).roundToInt())
+
+        val meterPoint = state.meterPoint ?: if (state.meterMode == MeterMode.SPOT) PreviewPoint(0.5f, 0.5f) else null
+        if (meterPoint != null) {
+            val ring = with(density) { 22.dp.toPx() }
+            Box(
+                Modifier.offset { position(meterPoint, ring) }.size(22.dp)
+                    .border(1.5.dp, Color.White, CircleShape),
+            )
+            val reading = state.pointReading
+            val warn = reading != null && (reading.clipped || reading.crushed)
+            // 札は丸の下に出す。押すと点を消す
+            Column(
+                Modifier
+                    .offset {
+                        val p = position(meterPoint, ring)
+                        IntOffset(p.x - with(density) { 24.dp.roundToPx() }, p.y + ring.roundToInt() + 4)
+                    }
+                    .size(width = 70.dp, height = 36.dp)
+                    .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                    .clickable(enabled = state.meterPoint != null) { controller.setMeterPoint(null) },
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                val color = if (warn) Color.Red else Color.White
+                Text(reading?.offsetText ?: "--", color = color, fontSize = 13.sp, lineHeight = 15.sp,
+                    fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                Text(reading?.zoneText ?: " ", color = color, fontSize = 9.sp, lineHeight = 11.sp,
+                    fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        // タップした所の印：WB は白い丸、ピントは黄色の四角。少しして消える
+        val marker = state.tapMarker
+        var visible by remember { mutableStateOf(false) }
+        LaunchedEffect(marker?.id) {
+            if (marker == null) return@LaunchedEffect
+            visible = true
+            delay(1200)
+            visible = false
+        }
+        if (marker != null && (visible || (!marker.whiteBalance && state.focusing))) {
+            val sizeDp = if (marker.whiteBalance) 44.dp else 72.dp
+            val sizePx = with(density) { sizeDp.toPx() }
+            Box(
+                Modifier.offset { position(marker.point, sizePx) }.size(sizeDp)
+                    .border(
+                        if (marker.whiteBalance) 2.dp else 1.5.dp,
+                        if (marker.whiteBalance) Color.White else Color.Yellow,
+                        if (marker.whiteBalance) CircleShape else RoundedCornerShape(0.dp),
+                    ),
+            )
         }
     }
 }

@@ -15,6 +15,7 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.DngCreator
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.ColorSpaceTransform
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.RggbChannelVector
 import android.hardware.camera2.params.SessionConfiguration
@@ -67,11 +68,53 @@ data class Capabilities(
     val shutterStops: List<Double> get() = ExposureScale.shutterStops(minShutter, maxShutter)
 }
 
+/** 測り方 */
+enum class MeterMode(val title: String) {
+    AVERAGE("平均"),
+    CENTER_WEIGHTED("中央重点"),
+    SPOT("スポット"),
+}
+
+/** 自前の測光の結果。18% グレー（ゾーン V）に写る明るさを 0 として、何段明るいか */
+data class MeterReading(
+    val offset: Float,
+    /** 白飛びしていて、本当はもっと明るいかもしれない */
+    val clipped: Boolean = false,
+    /** 暗すぎて測れない */
+    val crushed: Boolean = false,
+) {
+    val offsetText: String
+        get() {
+            if (crushed) return "暗すぎ"
+            val text = if (abs(offset) < 0.05f) "±0.0" else "%+.1f".format(offset)
+            return if (clipped) "${text}以上" else text
+        }
+
+    /** ゾーンシステムのゾーン（0〜X）。ゾーン V が 18% グレー */
+    val zoneText: String
+        get() = when {
+            clipped -> "白飛び"
+            crushed -> "黒つぶれ"
+            else -> {
+                val numerals = listOf("0", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X")
+                "ゾーン " + numerals[(5 + offset).roundToInt().coerceIn(0, 10)]
+            }
+        }
+}
+
+/** プレビューの上の位置（左上が 0、右下が 1） */
+data class PreviewPoint(val x: Float, val y: Float)
+
+/** タップした所に少しのあいだ出す印（WB は白い丸、ピントは黄色の四角） */
+data class TapMarker(val point: PreviewPoint, val whiteBalance: Boolean, val id: Long)
+
 /** 手動で固定している値。自動はなく、null は「まだ決めていない」 */
 data class ManualSettings(
     val iso: Int? = null,
     val shutter: Double? = null,
     val kelvin: Int? = null,
+    /** 緑と赤紫のずれ（正で赤紫寄り）。タップで白を合わせたときに決まる */
+    val tint: Int = 0,
     /** ピントの位置（ディオプター。0 が無限遠） */
     val focus: Float? = null,
 )
@@ -85,7 +128,15 @@ data class CameraUiState(
     val capabilities: Capabilities = Capabilities(),
     val manual: ManualSettings = ManualSettings(),
     /** 露出計：18% グレーに写る明るさを 0 として、何段明るいか */
-    val meter: Float? = null,
+    val meter: MeterReading? = null,
+    val meterMode: MeterMode = MeterMode.CENTER_WEIGHTED,
+    /** タップして測っている点（なければ、スポットのときは真ん中を測る） */
+    val meterPoint: PreviewPoint? = null,
+    /** 点で測った値（印の札に出す） */
+    val pointReading: MeterReading? = null,
+    val tapMarker: TapMarker? = null,
+    /** タップした所にピントを合わせている途中 */
+    val focusing: Boolean = false,
     val format: CaptureFormat = CaptureFormat.JPEG,
     val capturing: Boolean = false,
     val message: String? = null,
@@ -139,6 +190,20 @@ class CameraController(private val context: Context) {
     /** 撮影中のファイルのうち、まだ保存していない数 */
     private var pendingFiles = 0
     private var lastMeterTime = 0L
+
+    private val prefs = context.getSharedPreferences("procam", Context.MODE_PRIVATE)
+    /** 次の解析用の映像で、ここを白に合わせる */
+    private var pendingWhitePoint: PreviewPoint? = null
+    /** タップでピントを合わせているあいだの範囲 */
+    private var focusRegion: MeteringRectangle? = null
+    private var focusTriggered = false
+    private var focusDeadline = 0L
+
+    init {
+        val saved = prefs.getString("meterMode", null)
+        val mode = MeterMode.entries.firstOrNull { it.name == saved } ?: MeterMode.CENTER_WEIGHTED
+        _state.update { it.copy(meterMode = mode) }
+    }
 
     /** シャッター音（標準のカメラと同じ音。消す設定は付けない） */
     private val shutterSound = MediaActionSound().apply { load(MediaActionSound.SHUTTER_CLICK) }
@@ -203,6 +268,8 @@ class CameraController(private val context: Context) {
             baseGains = null
             colorTransform = null
             lastResult = null
+            focusRegion = null
+            pendingWhitePoint = null
         }
         _state.update { s ->
             val m = s.manual
@@ -211,6 +278,8 @@ class CameraController(private val context: Context) {
                 lensId = id,
                 capabilities = caps,
                 meter = if (switched) null else s.meter,
+                pointReading = if (switched) null else s.pointReading,
+                focusing = false,
                 manual = if (!switched) m else m.copy(
                     iso = m.iso?.let { iso ->
                         caps.isoStops.getOrNull(ExposureScale.nearestIndex(iso.toDouble(), caps.isoStops.map { it.toDouble() }))
@@ -442,7 +511,7 @@ class CameraController(private val context: Context) {
 
         val base = baseGains
         if (caps.manualWhiteBalance && m.kelvin != null && base != null) {
-            val gains = WhiteBalance.gains(m.kelvin, base, baseKelvin)
+            val gains = manualGains(m.kelvin, m.tint, base)
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
             builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
             builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, gains)
@@ -451,7 +520,12 @@ class CameraController(private val context: Context) {
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
         }
 
-        if (caps.manualFocus && m.focus != null) {
+        val region = focusRegion
+        if (region != null) {
+            // タップした所に一度だけピントを合わせる。合ったらその位置で固定する
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+            builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+        } else if (caps.manualFocus && m.focus != null) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, m.focus)
         } else {
@@ -471,15 +545,206 @@ class CameraController(private val context: Context) {
                 session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult,
             ) {
                 lastResult = result
+                checkFocus(result)
                 lockUnsetValues(result)
             }
         }, handler)
     }
 
+    // ---- タップ
+
+    fun cycleMeterMode() {
+        val all = MeterMode.entries
+        val next = all[(all.indexOf(_state.value.meterMode) + 1) % all.size]
+        prefs.edit().putString("meterMode", next.name).apply()
+        _state.update { it.copy(meterMode = next) }
+    }
+
+    /** タップした所で明るさを測る。null で点を消す */
+    fun setMeterPoint(point: PreviewPoint?) {
+        _state.update { it.copy(meterPoint = point, pointReading = null) }
+    }
+
+    /** タップした所を白に合わせる（次の解析用の映像で色を測る） */
+    fun whitePoint(point: PreviewPoint) = handler.post {
+        if (!_state.value.capabilities.manualWhiteBalance) {
+            message("このカメラでは WB を手動で決められません。")
+            return@post
+        }
+        if (baseGains == null || _state.value.manual.kelvin == null) {
+            message("まだ色を測っています。少し待ってからタップしてください。")
+            return@post
+        }
+        pendingWhitePoint = point
+        _state.update { it.copy(tapMarker = TapMarker(point, whiteBalance = true, id = SystemClock.elapsedRealtime())) }
+    }
+
+    /** タップした所に一度だけピントを合わせ、その位置で固定する */
+    fun focusAt(point: PreviewPoint) = handler.post {
+        val chars = characteristics ?: return@post
+        val s = session ?: return@post
+        val camera = device ?: return@post
+        val regions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        if (!_state.value.capabilities.manualFocus || regions < 1) {
+            message("このカメラは、タップでピントを合わせられません。")
+            return@post
+        }
+        val active = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
+        val (ix, iy) = toImage(point)
+        // 短い辺の 10% 四方
+        val side = max(min(active.width(), active.height()) / 10, 8)
+        val x = (ix * active.width() - side / 2).toInt().coerceIn(0, active.width() - side)
+        val y = (iy * active.height() - side / 2).toInt().coerceIn(0, active.height() - side)
+        focusRegion = MeteringRectangle(x, y, side, side, MeteringRectangle.METERING_WEIGHT_MAX - 1)
+        focusTriggered = false
+        focusDeadline = SystemClock.elapsedRealtime() + 3000
+        _state.update {
+            it.copy(focusing = true, tapMarker = TapMarker(point, whiteBalance = false, id = SystemClock.elapsedRealtime()))
+        }
+        updatePreview()
+        val trigger = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+        previewSurface?.let(trigger::addTarget)
+        analysisReader?.surface?.let(trigger::addTarget)
+        applyManual(trigger)
+        trigger.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+        s.capture(trigger.build(), null, handler)
+        focusTriggered = true
+    }
+
+    /** ピントが合ったら（3 秒たっても合わなければそこで）、その位置で手動に固定する */
+    private fun checkFocus(result: TotalCaptureResult) {
+        if (focusRegion == null || !focusTriggered) return
+        val af = result.get(CaptureResult.CONTROL_AF_STATE)
+        val locked = af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+        val done = locked || af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+        if (!done && SystemClock.elapsedRealtime() < focusDeadline) return
+        focusRegion = null
+        focusTriggered = false
+        val distance = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+        _state.update { s ->
+            s.copy(focusing = false, manual = if (distance != null) s.manual.copy(focus = distance) else s.manual)
+        }
+        updatePreview()
+        if (!locked) message("ピントが合いきりませんでした。いまの位置で固定しました。")
+    }
+
+    /** プレビューの位置を、解析用の映像（センサーの向きのまま）の位置に直す */
+    private fun toImage(point: PreviewPoint): Pair<Float, Float> {
+        val chars = characteristics
+        val sensor = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val front = chars?.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+        // 前面カメラのプレビューは左右が反転している
+        val dx = if (front) 1 - point.x else point.x
+        val dy = point.y
+        return when (sensor) {
+            90 -> Pair(dy, 1 - dx)
+            180 -> Pair(1 - dx, 1 - dy)
+            270 -> Pair(1 - dy, dx)
+            else -> Pair(dx, dy)
+        }
+    }
+
+    /** 手動のゲイン。色温度から求め、ティントの分だけ緑を変える（どれも 1 以上にそろえる） */
+    private fun manualGains(kelvin: Int, tint: Int, base: RggbChannelVector): RggbChannelVector {
+        val g = WhiteBalance.gains(kelvin, base, baseKelvin)
+        val green = g.greenEven * 2.0.pow(-tint / 200.0).toFloat()
+        val lowest = minOf(g.red, green, g.blue)
+        val scale = if (lowest < 1f) 1f / lowest else 1f
+        return RggbChannelVector(g.red * scale, green * scale, green * scale, g.blue * scale)
+    }
+
+    private fun applyWhitePoint(image: Image, point: PreviewPoint) {
+        val (ix, iy) = toImage(point)
+        val sample = sample(image, ix, iy, 0.03f)
+        val base = baseGains
+        val m = _state.value.manual
+        val kelvin = m.kelvin
+        if (sample == null || base == null || kelvin == null) {
+            message("色を読み取れませんでした。")
+            return
+        }
+        if (sample.maxChannel > 0.97f) {
+            message("明るすぎて色を測れません。白い所が飛ばない明るさにしてからタップしてください。")
+            return
+        }
+        val r = sample.red.toDouble().pow(2.2)
+        val g = sample.green.toDouble().pow(2.2)
+        val b = sample.blue.toDouble().pow(2.2)
+        if (0.2126 * r + 0.7152 * g + 0.0722 * b < 0.01 || r <= 0 || b <= 0) {
+            message("暗すぎて色を測れません。もっと明るい白い所をタップしてください。")
+            return
+        }
+        // いまのゲインに、測った色の緑との比をかけると、そこが白になる
+        val current = manualGains(kelvin, m.tint, base)
+        val green = current.greenEven.toDouble()
+        val (k, tint) = WhiteBalance.decompose(current.red * g / r / green, current.blue * g / b / green, base, baseKelvin)
+        _state.update { it.copy(manual = it.manual.copy(kelvin = k, tint = tint)) }
+        updatePreview()
+        message("タップした所を白にしました（${k}K・ティント ${tintText(tint)}）")
+    }
+
     // ---- 露出計
 
-    /** 映像の明るさを自分で測る（中央重点：中央の半分を 75%、全体を 25%）。18% グレーが 0 */
+    /** 映像の点のまわりの、平均の色（ガンマのまま 0〜1）と、光の量に直した明るさの平均 */
+    private class Sample(
+        val red: Float, val green: Float, val blue: Float,
+        val maxChannel: Float, val linearLuma: Double,
+    )
+
+    /** (x, y) は映像の上の割合の位置。size は短い辺に対する四角の大きさ */
+    private fun sample(image: Image, x: Float, y: Float, size: Float): Sample? {
+        val width = image.width
+        val height = image.height
+        val half = max((min(width, height) * size / 2).toInt(), 2)
+        val cx = (x * width).toInt().coerceIn(half, width - half - 1)
+        val cy = (y * height).toInt().coerceIn(half, height - half - 1)
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+        var r = 0.0; var g = 0.0; var b = 0.0; var linear = 0.0
+        var top = 0.0
+        var count = 0
+        for (py in cy - half..cy + half) {
+            for (px in cx - half..cx + half) {
+                val l = (yPlane.buffer.get(py * yPlane.rowStride + px * yPlane.pixelStride).toInt() and 0xFF).toDouble()
+                val u = (uPlane.buffer.get((py / 2) * uPlane.rowStride + (px / 2) * uPlane.pixelStride).toInt() and 0xFF) - 128
+                val v = (vPlane.buffer.get((py / 2) * vPlane.rowStride + (px / 2) * vPlane.pixelStride).toInt() and 0xFF) - 128
+                val pr = (l + 1.402 * v).coerceIn(0.0, 255.0)
+                val pg = (l - 0.344 * u - 0.714 * v).coerceIn(0.0, 255.0)
+                val pb = (l + 1.772 * u).coerceIn(0.0, 255.0)
+                r += pr; g += pg; b += pb
+                top = max(top, max(pr, max(pg, pb)))
+                linear += (l / 255).pow(2.2)
+                count++
+            }
+        }
+        if (count == 0) return null
+        return Sample(
+            (r / count / 255).toFloat(), (g / count / 255).toFloat(), (b / count / 255).toFloat(),
+            (top / 255).toFloat(), linear / count,
+        )
+    }
+
+    /** 点で測る（短い辺の 4% 四方）。どれかの色が上限に届いていたら、白飛びとする */
+    private fun spotReading(image: Image, point: Pair<Float, Float>): MeterReading? {
+        val sample = sample(image, point.first, point.second, 0.04f) ?: return null
+        return reading(sample.linearLuma).copy(clipped = sample.maxChannel > 0.98f)
+    }
+
+    private fun reading(linear: Double): MeterReading {
+        val offset = (ln(max(linear, 0.0001) / 0.18) / ln(2.0)).toFloat()
+        return MeterReading(offset, crushed = linear < 0.0015)
+    }
+
+    /**
+     * 映像の明るさを自分で測る。18% グレーが 0。
+     * 平均：全体、中央重点：中央の半分を 75%・全体を 25%、スポット：タップした所か真ん中
+     */
     private fun meter(image: Image) {
+        pendingWhitePoint?.let {
+            pendingWhitePoint = null
+            applyWhitePoint(image, it)
+        }
         val now = SystemClock.elapsedRealtime()
         if (now - lastMeterTime < 100) return
         lastMeterTime = now
@@ -487,7 +752,8 @@ class CameraController(private val context: Context) {
         val buffer = plane.buffer
         val width = image.width
         val height = image.height
-        val withHistogram = _state.value.showHistogram
+        val state = _state.value
+        val withHistogram = state.showHistogram
         val uPlane = image.planes[1]
         val vPlane = image.planes[2]
         val bins = 64
@@ -502,7 +768,7 @@ class CameraController(private val context: Context) {
         for (y in 0 until height step step) {
             for (x in 0 until width step step) {
                 val luma = (buffer.get(y * plane.rowStride + x * plane.pixelStride).toInt() and 0xFF) / 255.0
-                // ガンマを外して光の量に直す
+                // ガンマを外して光の量に直す（見た目の値のまま平均すると暗めに出る）
                 val linear = luma.pow(2.2)
                 all += linear; allCount++
                 if (x in width / 4 until width * 3 / 4 && y in height / 4 until height * 3 / 4) {
@@ -521,10 +787,16 @@ class CameraController(private val context: Context) {
             }
         }
         if (allCount == 0 || centerCount == 0) return
-        val value = 0.75 * center / centerCount + 0.25 * all / allCount
-        val offset = (ln(max(value, 0.0001) / 0.18) / ln(2.0)).toFloat()
+        val point = state.meterPoint?.let { spotReading(image, toImage(it)) }
+        val reading = when (state.meterMode) {
+            MeterMode.AVERAGE -> reading(all / allCount)
+            MeterMode.CENTER_WEIGHTED -> reading(0.75 * center / centerCount + 0.25 * all / allCount)
+            MeterMode.SPOT -> point ?: spotReading(image, Pair(0.5f, 0.5f))
+        }
+        // スポットで点がないときは、真ん中の印に同じ値を出す
+        val shown = point ?: if (state.meterMode == MeterMode.SPOT) reading else null
         val histogram = if (withHistogram) histogram(red, green, blue) else null
-        _state.update { it.copy(meter = offset, histogram = histogram) }
+        _state.update { it.copy(meter = reading, pointReading = shown, histogram = histogram) }
     }
 
     private fun histogram(red: IntArray, green: IntArray, blue: IntArray): Histogram? {
@@ -697,6 +969,23 @@ object WhiteBalance {
         )
     }
 
+    /**
+     * 緑を 1 とした赤・青のゲインを、色温度とティントに分ける。
+     * 赤と青の比で色温度を決め、残りの緑とのずれをティントにする（正で赤紫寄り）
+     */
+    fun decompose(red: Double, blue: Double, base: RggbChannelVector, baseKelvin: Int): Pair<Int, Int> {
+        val target = ln(red / blue)
+        val kelvin = (2500..9000 step 100).minBy { k ->
+            val g = gains(k, base, baseKelvin)
+            abs(ln((g.red / g.blue).toDouble()) - target)
+        }
+        val g = gains(kelvin, base, baseKelvin)
+        val green = g.greenEven.toDouble()
+        val ratio = kotlin.math.sqrt((red / (g.red / green)) * (blue / (g.blue / green)))
+        val tint = (200 * ln(ratio) / ln(2.0)).roundToInt().coerceIn(-150, 150)
+        return Pair(kelvin, tint)
+    }
+
     /** 自動 WB のゲインに近い色温度を探す */
     fun kelvin(gains: RggbChannelVector): Int {
         val green = (gains.greenEven + gains.greenOdd) / 2
@@ -707,3 +996,6 @@ object WhiteBalance {
         }
     }
 }
+
+/** ティントの表し方（0 か、符号付き） */
+fun tintText(tint: Int): String = if (tint == 0) "0" else "%+d".format(tint)
