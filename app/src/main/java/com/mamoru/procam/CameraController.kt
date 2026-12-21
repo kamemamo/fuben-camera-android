@@ -6,6 +6,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -27,8 +28,11 @@ import android.media.MediaActionSound
 import android.net.Uri
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
+import android.os.Message
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.util.Log
 import android.util.Size
 import android.view.OrientationEventListener
 import android.view.Surface
@@ -52,6 +56,30 @@ enum class CaptureFormat(val title: String, val jpeg: Boolean, val raw: Boolean)
     JPEG("JPEG", jpeg = true, raw = false),
     RAW("RAW", jpeg = false, raw = true),
     RAW_JPEG("RAW+JPEG", jpeg = true, raw = true),
+}
+
+/**
+ * カメラに同時に頼む映像の組み合わせ（プレビューはいつも入る）。
+ * 4 つ全部はどの端末でも動くとは限らず、断られたり、カメラごと止まったりすることがある。
+ * だめだったら、次の軽い組み合わせで開き直す
+ */
+private enum class StreamPlan(val analysis: Boolean, val jpeg: Boolean, val raw: Boolean) {
+    ALL(analysis = true, jpeg = true, raw = true),
+    RAW(analysis = true, jpeg = false, raw = true),
+    JPEG(analysis = true, jpeg = true, raw = false),
+    /** 測光もあきらめて、写すことだけにする */
+    MINIMAL(analysis = false, jpeg = true, raw = false);
+
+    fun covers(format: CaptureFormat) = (raw || !format.raw) && (jpeg || !format.jpeg)
+
+    companion object {
+        /** 保存形式に合う組み合わせを、試す順に並べる。RAW は選んでいるときだけ頼む */
+        fun candidates(format: CaptureFormat, rawAvailable: Boolean): List<StreamPlan> = when {
+            !format.raw || !rawAvailable -> listOf(JPEG, MINIMAL)
+            format.jpeg -> listOf(ALL, RAW, JPEG, MINIMAL)
+            else -> listOf(RAW, JPEG, MINIMAL)
+        }
+    }
 }
 
 /** カメラでできること */
@@ -207,6 +235,7 @@ private const val WHITE_MATCH_DAMPING = 0.35
 private const val WHITE_MATCH_SETTLE_NS = 100_000_000L
 /** ピーキングで輪郭とみなす、明るさの変わり方（隣どうしの差、0〜255） */
 private const val PEAKING_THRESHOLD = 48
+private const val TAG = "ProCam"
 
 /**
  * Camera2 でカメラを動かす。自動は使わず、起動直後にカメラが測った値で固定し、
@@ -216,7 +245,7 @@ private const val PEAKING_THRESHOLD = 48
 class CameraController(private val context: Context) {
     private val manager = context.getSystemService(CameraManager::class.java)
     private val thread = HandlerThread("camera").apply { start() }
-    private val handler = Handler(thread.looper)
+    private val handler = CameraHandler(thread.looper)
     private val executor = Executor { handler.post(it) }
 
     private val _state = MutableStateFlow(CameraUiState())
@@ -228,6 +257,12 @@ class CameraController(private val context: Context) {
     private var texture: SurfaceTexture? = null
     /** 開いている途中で切り替えたとき、古い方を閉じるための番号 */
     private var openGeneration = 0
+    /** いま使っている映像の組み合わせ */
+    private var plan: StreamPlan? = null
+    /** plan を頼んでから、最初の 1 枚が写るまでのあいだ true */
+    private var starting = false
+    /** 動かなかった組み合わせ（カメラごと） */
+    private val rejectedPlans = mutableSetOf<Pair<String, StreamPlan>>()
     private var characteristics: CameraCharacteristics? = null
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
@@ -260,6 +295,32 @@ class CameraController(private val context: Context) {
     private var focusRegion: MeteringRectangle? = null
     private var focusTriggered = false
     private var focusDeadline = 0L
+
+    /**
+     * カメラへの操作は、端末の都合（ほかのアプリに取られた、組み合わせを断られたなど）で例外になることがある。
+     * アプリごと落とさず、開き直すか、理由を画面に出す
+     */
+    private inner class CameraHandler(looper: Looper) : Handler(looper) {
+        override fun dispatchMessage(msg: Message) {
+            try {
+                super.dispatchMessage(msg)
+            } catch (e: CameraAccessException) {
+                onCameraException(e)
+            } catch (e: IllegalStateException) {
+                onCameraException(e)
+            } catch (e: IllegalArgumentException) {
+                onCameraException(e)
+            } catch (e: SecurityException) {
+                onCameraException(e)
+            }
+        }
+    }
+
+    private fun onCameraException(e: Exception) {
+        Log.e(TAG, "カメラの操作に失敗（$plan）", e)
+        val reason = if (e is CameraAccessException) "エラー ${e.reason}" else e.javaClass.simpleName
+        if (starting) planFailed(reason) else message("カメラの操作に失敗しました（$reason）")
+    }
 
     init {
         val saved = prefs.getString("meterMode", null)
@@ -323,7 +384,11 @@ class CameraController(private val context: Context) {
 
     fun stop() {
         orientationListener.disable()
-        handler.post { close() }
+        handler.post {
+            close()
+            // ほかのアプリに取られただけかもしれないので、ふだんの組み合わせは次に開くときにまた試す
+            rejectedPlans.removeAll { it.second == StreamPlan.JPEG }
+        }
     }
 
     fun release() {
@@ -335,7 +400,8 @@ class CameraController(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     private fun open(texture: SurfaceTexture) {
-        if (device != null) return
+        // もう開いているか、開いている途中
+        if (device != null || previewSurface != null) return
         val lenses = _state.value.lenses.ifEmpty { findLenses() }
         val id = requestedId?.takeIf { want -> lenses.any { it.id == want } }
             ?: lenses.firstOrNull { !it.front }?.id
@@ -377,11 +443,15 @@ class CameraController(private val context: Context) {
 
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
         // プレビューも写真もセンサーと同じ 4:3 にする
-        val preview = largest43(map.getOutputSizes(SurfaceTexture::class.java), maxWidth = 1920)
+        // ほかの映像と同時に使えると決まっているのは 1080p まで
+        val preview = largest43(map.getOutputSizes(SurfaceTexture::class.java), maxHeight = 1080)
         texture.setDefaultBufferSize(preview.width, preview.height)
         previewSurface = Surface(texture)
 
-        analysisReader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2).apply {
+        val yuvSizes = map.getOutputSizes(ImageFormat.YUV_420_888)
+        val vga = Size(640, 480)
+        val analysis = if (yuvSizes == null || vga in yuvSizes) vga else largest43(yuvSizes, maxHeight = 1080)
+        analysisReader = ImageReader.newInstance(analysis.width, analysis.height, ImageFormat.YUV_420_888, 2).apply {
             setOnImageAvailableListener({ reader -> reader.acquireLatestImage()?.use(::meter) }, handler)
         }
         val jpegSize = largest43(map.getOutputSizes(ImageFormat.JPEG))
@@ -412,32 +482,90 @@ class CameraController(private val context: Context) {
 
             override fun onDisconnected(camera: CameraDevice) {
                 camera.close()
-                device = null
+                if (generation == openGeneration) close()
             }
 
             override fun onError(camera: CameraDevice, error: Int) {
+                Log.e(TAG, "カメラのエラー $error（$plan）")
                 camera.close()
-                device = null
-                message("カメラを開けませんでした（エラー $error）")
+                if (generation != openGeneration) return
+                // 頼んだ組み合わせのせいで、カメラごと止まることがある
+                val broken = error == ERROR_CAMERA_DEVICE || error == ERROR_CAMERA_SERVICE
+                if (starting && broken) {
+                    planFailed("エラー $error")
+                } else {
+                    close()
+                    message("カメラを開けませんでした（エラー $error）")
+                }
             }
         })
     }
 
+    /** いまの保存形式に合う組み合わせのうち、まだ断られていない最初のもの */
+    private fun nextPlan(): StreamPlan? {
+        val id = cameraId ?: return null
+        val candidates = StreamPlan.candidates(_state.value.format, rawReader != null)
+        return candidates.firstOrNull { (id to it) !in rejectedPlans }
+    }
+
+    /** 頼んだ組み合わせが動かなかった。覚えておいて、次の組み合わせで開き直す */
+    private fun planFailed(reason: String) {
+        val id = cameraId
+        val failed = plan
+        close()
+        if (id == null || failed == null) return
+        Log.w(TAG, "カメラ $id で $failed が使えない（$reason）")
+        rejectedPlans += id to failed
+        if (StreamPlan.candidates(_state.value.format, _state.value.capabilities.raw).all { (id to it) in rejectedPlans }) {
+            // 次に開くときは、また最初から試す
+            rejectedPlans.removeAll { it.first == id }
+            message("カメラの準備に失敗しました（$reason）")
+            return
+        }
+        // カメラが止まったあとは、立ち直るまで少し待つ
+        val generation = openGeneration
+        handler.postDelayed({ if (generation == openGeneration) texture?.let(::open) }, 500)
+    }
+
+    /** 保存形式のとおりには撮れない組み合わせになったら、撮れる形式に変えて知らせる */
+    private fun adoptPlan(plan: StreamPlan) {
+        val format = _state.value.format
+        if (rawReader == null || plan.covers(format)) return
+        val next = if (plan.raw) CaptureFormat.RAW else CaptureFormat.JPEG
+        prefs.edit().putString("format", next.name).apply()
+        _state.update { it.copy(format = next) }
+        message(
+            if (plan.raw) "このカメラは RAW と JPEG を同時に撮れないので、RAW だけにします。"
+            else "このカメラでは RAW を使えなかったので、JPEG にします。",
+        )
+    }
+
     private fun createSession(camera: CameraDevice) {
-        val surfaces = listOfNotNull(previewSurface, analysisReader?.surface, jpegReader?.surface, rawReader?.surface)
+        val next = nextPlan() ?: return
+        session = null
+        plan = next
+        starting = true
+        val surfaces = listOfNotNull(
+            previewSurface,
+            analysisReader?.surface?.takeIf { next.analysis },
+            jpegReader?.surface?.takeIf { next.jpeg },
+            rawReader?.surface?.takeIf { next.raw },
+        )
         val config = SessionConfiguration(
             SessionConfiguration.SESSION_REGULAR,
             surfaces.map { OutputConfiguration(it) },
             executor,
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
+                    if (device !== camera || plan != next) return
+                    adoptPlan(next)
                     session = s
                     lockNotBefore = SystemClock.elapsedRealtime() + 1000
                     updatePreview()
                 }
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
-                    message("カメラの準備に失敗しました。")
+                    if (device === camera && plan == next) planFailed("組み合わせ")
                 }
             },
         )
@@ -447,13 +575,19 @@ class CameraController(private val context: Context) {
     private fun close() {
         whiteMatch = null
         openGeneration++
+        plan = null
+        starting = false
         session?.close(); session = null
         device?.close(); device = null
         analysisReader?.close(); analysisReader = null
         jpegReader?.close(); jpegReader = null
         rawReader?.close(); rawReader = null
         pendingRawImage?.close(); pendingRawImage = null
+        pendingRawResult = null
         previewSurface?.release(); previewSurface = null
+        // 撮っている途中で閉じたら、その写真はもう届かない。次に撮れるように戻す
+        pendingFiles = 0
+        _state.update { if (it.capturing) it.copy(capturing = false) else it }
     }
 
     /** アプリから開けるカメラを並べる。背面はメインのカメラを 1× とした倍率で呼ぶ */
@@ -489,7 +623,9 @@ class CameraController(private val context: Context) {
         return Capabilities(
             manualSensor = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in list,
             manualWhiteBalance = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING in list,
-            raw = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW in list,
+            raw = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW in list &&
+                !chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                    ?.getOutputSizes(ImageFormat.RAW_SENSOR).isNullOrEmpty(),
             isoRange = if (iso != null) iso.lower..iso.upper else 100..3200,
             minShutter = (exposure?.lower ?: 125_000L) / 1e9,
             // 1 秒より長い露光はプレビューが止まるので、ここでは 1 秒までにする
@@ -499,9 +635,9 @@ class CameraController(private val context: Context) {
         )
     }
 
-    private fun largest43(sizes: Array<Size>, maxWidth: Int = Int.MAX_VALUE): Size {
-        val fourThree = sizes.filter { it.width * 3 == it.height * 4 && it.width <= maxWidth }
-        return (fourThree.ifEmpty { sizes.filter { it.width <= maxWidth }.ifEmpty { sizes.toList() } })
+    private fun largest43(sizes: Array<Size>, maxHeight: Int = Int.MAX_VALUE): Size {
+        val fourThree = sizes.filter { it.width * 3 == it.height * 4 && it.height <= maxHeight }
+        return (fourThree.ifEmpty { sizes.filter { it.height <= maxHeight }.ifEmpty { sizes.toList() } })
             .maxBy { it.width * it.height }
     }
 
@@ -541,13 +677,21 @@ class CameraController(private val context: Context) {
         _state.update { it.copy(showPeaking = show, peaking = null) }
     }
 
-    fun setFormat(format: CaptureFormat) {
-        if (format.raw && !_state.value.capabilities.raw) {
+    fun setFormat(requested: CaptureFormat) = handler.post {
+        // 撮っている途中で組み合わせを変えると、写真が届かなくなる
+        if (pendingFiles > 0) return@post
+        val id = cameraId
+        fun rejected(plan: StreamPlan) = id != null && (id to plan) in rejectedPlans
+        if (requested.raw && (!_state.value.capabilities.raw || rejected(StreamPlan.RAW))) {
             message("このカメラは RAW に対応していません。")
-            return
+            return@post
         }
+        // RAW と JPEG を同時に撮れないとわかっていたら、飛ばして JPEG に戻る
+        val format = if (requested == CaptureFormat.RAW_JPEG && rejected(StreamPlan.ALL)) CaptureFormat.JPEG else requested
         prefs.edit().putString("format", format.name).apply()
         _state.update { it.copy(format = format) }
+        val camera = device ?: return@post
+        if (plan?.covers(format) != true) createSession(camera)
     }
 
     private fun updateManual(change: (ManualSettings) -> ManualSettings) {
@@ -583,7 +727,8 @@ class CameraController(private val context: Context) {
         var baseChanged = false
         if (caps.manualWhiteBalance && baseGains == null) {
             val gains = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
-            if (gains != null) {
+            // 値を入れてこない端末がある。0 のまま計算すると、カメラに渡せない値になる
+            if (gains != null && listOf(gains.red, gains.greenEven, gains.greenOdd, gains.blue).all { it.isFinite() && it > 0f }) {
                 colorTransform = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
                 baseGains = gains
                 baseKelvin = (WhiteBalance.kelvin(gains) / 100f).roundToInt() * 100
@@ -638,18 +783,21 @@ class CameraController(private val context: Context) {
         }
     }
 
+    private fun analysisTarget(): Surface? = analysisReader?.surface?.takeIf { plan?.analysis == true }
+
     private fun updatePreview() {
         val s = session ?: return
         val camera = device ?: return
         val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
         previewSurface?.let(builder::addTarget)
-        analysisReader?.surface?.let(builder::addTarget)
+        analysisTarget()?.let(builder::addTarget)
         applyManual(builder)
         builder.setTag(++previewGeneration)
         s.setRepeatingRequest(builder.build(), object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(
                 session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult,
             ) {
+                if (session === this@CameraController.session) starting = false
                 lastResult = result
                 whiteMatch?.let { match ->
                     val generation = request.tag as? Int ?: 0
@@ -726,7 +874,7 @@ class CameraController(private val context: Context) {
         updatePreview()
         val trigger = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
         previewSurface?.let(trigger::addTarget)
-        analysisReader?.surface?.let(trigger::addTarget)
+        analysisTarget()?.let(trigger::addTarget)
         applyManual(trigger)
         trigger.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
         s.capture(trigger.build(), null, handler)
@@ -1031,9 +1179,10 @@ class CameraController(private val context: Context) {
         val camera = device ?: return@post
         if (pendingFiles > 0) return@post
         val format = _state.value.format
-        val withRaw = format.raw && rawReader != null
+        val withRaw = format.raw && rawReader != null && plan?.raw == true
         // RAW だけを選んでいても、RAW を使えないカメラでは JPEG で撮る
-        val withJpeg = format.jpeg || !withRaw
+        val withJpeg = (format.jpeg || !withRaw) && plan?.jpeg == true
+        if (!withRaw && !withJpeg) return@post
         val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
         if (withJpeg) jpegReader?.surface?.let(builder::addTarget)
         if (withRaw) rawReader?.surface?.let(builder::addTarget)
@@ -1103,6 +1252,10 @@ class CameraController(private val context: Context) {
                 dng.setOrientation(exifOrientation(jpegOrientation()))
                 save("$pendingName.dng", "image/x-adobe-dng") { dng.writeImage(it, image) }
             }
+        } catch (e: IllegalArgumentException) {
+            // DNG に要る情報を返さない端末がある
+            Log.e(TAG, "DNG を作れない", e)
+            false
         } finally {
             image.close()
         }
