@@ -1,59 +1,81 @@
 package com.mamoru.procam
 
 import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.Surface
 import android.view.TextureView
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.platform.LocalDensity
-import kotlinx.coroutines.delay
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -97,6 +119,19 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    /** 音量ボタンでもシャッターを切る（押したままにしても 1 枚だけ） */
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
+        isShutterKey(keyCode) || super.onKeyDown(keyCode, event)
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (!isShutterKey(keyCode)) return super.onKeyUp(keyCode, event)
+        controller.capture()
+        return true
+    }
+
+    private fun isShutterKey(keyCode: Int) =
+        permitted && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
+
     override fun onDestroy() {
         controller.release()
         super.onDestroy()
@@ -104,7 +139,30 @@ class MainActivity : ComponentActivity() {
 }
 
 /** マニュアルで操作する項目 */
-private enum class Control(val title: String) { ISO("ISO"), SHUTTER("SS"), WB("WB"), FOCUS("ピント") }
+private enum class Control(val title: String) {
+    ISO("ISO"), SHUTTER("SS"), WB("WB"), TINT("ティント"), FOCUS("ピント");
+
+    /** 色を決める項目か（選んでいるとき、タップした所をグレーと比べる） */
+    val isColor: Boolean get() = this == WB || this == TINT
+
+    /** 選んでいるときにタップでできること */
+    val tapHint: String?
+        get() = when {
+            isColor -> "白かグレーの物をタップし、2 つの色がそろうまで回します"
+            this == FOCUS -> "プレビューをタップすると、そこにピントを合わせます"
+            else -> null
+        }
+
+    fun isAvailable(caps: Capabilities): Boolean = when (this) {
+        ISO, SHUTTER -> caps.manualSensor
+        WB, TINT -> caps.manualWhiteBalance
+        FOCUS -> caps.manualFocus
+    }
+}
+
+/** 横向きのときの、操作パネルとボタンの列の幅 */
+private val SIDE_PANEL = 200.dp
+private val SIDE_BUTTONS = 84.dp
 
 @Composable
 private fun CameraScreen(
@@ -113,140 +171,361 @@ private fun CameraScreen(
     onTextureReady: (SurfaceTexture) -> Unit,
 ) {
     val state by controller.state.collectAsState()
-    val context = androidx.compose.ui.platform.LocalContext.current
     var selected by remember { mutableStateOf<Control?>(null) }
+    var toast by remember { mutableStateOf<String?>(null) }
+    var toastId by remember { mutableIntStateOf(0) }
+    val showToast: (String) -> Unit = { text -> toast = text; toastId++ }
+    // 画面の向き（Surface.ROTATION_*）
+    val view = LocalView.current
+    var rotation by remember { mutableIntStateOf(view.display?.rotation ?: Surface.ROTATION_0) }
 
-    LaunchedEffect(state.messageId) {
-        state.message?.let { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }
+    LaunchedEffect(rotation) { controller.setDisplayRotation(rotation) }
+    LaunchedEffect(state.messageId) { state.message?.let(showToast) }
+    LaunchedEffect(toastId) {
+        delay(2500)
+        toast = null
     }
+    val comparing = selected?.isColor == true && state.capabilities.manualWhiteBalance
+    LaunchedEffect(comparing) { controller.setComparing(comparing) }
 
     // 画面の端まで広がるので（対象 SDK 35 以上）、状態表示とナビゲーションのバーのぶん内側に置く
-    Column(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
-        // 上のバー：保存形式
-        Row(
-            Modifier.fillMaxWidth().height(40.dp).padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
+    BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
+        val landscape = maxWidth > maxHeight
+        // プレビューは、向きが変わっても同じものを使い続ける（作り直すとカメラの映像が途切れる）
+        Box(
+            if (landscape) Modifier.fillMaxSize().padding(top = 8.dp, bottom = 8.dp, end = SIDE_PANEL + SIDE_BUTTONS)
+            else Modifier.fillMaxSize().padding(top = 40.dp),
+            contentAlignment = if (landscape) Alignment.Center else Alignment.TopCenter,
         ) {
-            val raw = state.format.raw
-            Text(
-                state.format.title,
-                color = if (raw) Color.Black else Color.White,
-                fontWeight = FontWeight.Bold,
-                fontSize = 13.sp,
-                modifier = Modifier
-                    .background(if (raw) Color.Yellow else Color.White.copy(alpha = 0.15f), RoundedCornerShape(50))
-                    .clickable {
-                        // JPEG → RAW → RAW+JPEG の順に切り替える（RAW を使えないカメラでは JPEG のまま）
-                        val all = CaptureFormat.entries
-                        controller.setFormat(all[(all.indexOf(state.format) + 1) % all.size])
-                    }
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
-            )
-            Spacer(Modifier.weight(1f))
-            FlipButton(state, controller)
-            Spacer(Modifier.size(8.dp))
-            // ヒストグラムのオンオフ
-            Text(
-                "ヒストグラム",
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                fontSize = 12.sp,
-                modifier = Modifier
-                    .background(
-                        if (state.showHistogram) Color.White.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.12f),
-                        RoundedCornerShape(50),
-                    )
-                    .clickable { controller.setShowHistogram(!state.showHistogram) }
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
-            )
-        }
-
-        // プレビュー（センサーと同じ 3:4）
-        Box(Modifier.fillMaxWidth().aspectRatio(3f / 4f)) {
-            if (permitted) {
-                AndroidView(
-                    factory = { ctx ->
-                        TextureView(ctx).apply {
-                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                override fun onSurfaceTextureAvailable(s: SurfaceTexture, w: Int, h: Int) =
-                                    onTextureReady(s)
-                                override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) {}
-                                override fun onSurfaceTextureDestroyed(s: SurfaceTexture) = true
-                                override fun onSurfaceTextureUpdated(s: SurfaceTexture) {}
-                            }
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                Text(
-                    "カメラの使用を許可してください",
-                    color = Color.White,
-                    modifier = Modifier.align(Alignment.Center),
-                )
-            }
-
-            // タップ：WB を選んでいれば白に合わせ、ピントを選んでいればピントを合わせ、ほかは明るさを測る
+            // センサーと同じ 4:3
             Box(
-                Modifier.fillMaxSize().pointerInput(selected, permitted) {
-                    if (!permitted) return@pointerInput
-                    detectTapGestures { offset ->
-                        val point = PreviewPoint(
-                            (offset.x / size.width).coerceIn(0f, 1f),
-                            (offset.y / size.height).coerceIn(0f, 1f),
-                        )
-                        when (selected) {
-                            Control.WB -> controller.whitePoint(point)
-                            Control.FOCUS -> controller.focusAt(point)
-                            else -> controller.setMeterPoint(point)
-                        }
-                    }
-                },
-            )
-            PreviewMarks(state, controller)
-
-            state.histogram?.let { histogram ->
-                HistogramView(histogram, Modifier.align(Alignment.TopStart).padding(10.dp))
+                Modifier.aspectRatio(if (landscape) 4f / 3f else 3f / 4f, matchHeightConstraintsFirst = landscape)
+                    .clipToBounds(),
+            ) {
+                Preview(state, controller, permitted, selected, comparing, rotation, { rotation = it }, toast, onTextureReady)
             }
-
-            // 写真に被るのは、同じ向きのレンズが 2 つ以上あるときのレンズの切り替えだけにする
-            LensSelector(state, controller, Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp))
         }
 
-        // マニュアルパネル（プレビューとシャッターのあいだの黒い所に詰めて置く）
-        ExposureMeter(state.meter, state.meterMode, controller::cycleMeterMode)
-        InfoRow(state)
-        Spacer(Modifier.weight(1f))
-        selected?.let { Dial(it, state, controller) }
-
-        // 4 つの項目をシャッターの左右に 2 つずつ置く
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            val chip = @Composable { control: Control ->
-                Chip(control, state, selected == control, Modifier.weight(1f)) {
+        val chip = @Composable { scope: RowScope, control: Control, weight: Float ->
+            with(scope) {
+                Chip(control, state, selected == control, Modifier.weight(weight)) {
                     val choosing = selected != control
                     selected = if (choosing) control else null
-                    // 選んだときに、タップでできることを一度だけ知らせる
-                    if (choosing && control == Control.WB) {
-                        Toast.makeText(context, "プレビューの白い所をタップすると、そこを白に合わせます", Toast.LENGTH_SHORT).show()
-                    } else if (choosing && control == Control.FOCUS) {
-                        Toast.makeText(context, "プレビューをタップすると、そこにピントを合わせます", Toast.LENGTH_SHORT).show()
-                    }
+                    // 縦向きではダイヤルの下に説明を出す場所がないので、選んだときに一度だけ知らせる
+                    if (choosing && !landscape) control.tapHint?.let(showToast)
                 }
             }
-            chip(Control.ISO)
-            chip(Control.SHUTTER)
-            Box(
-                Modifier.padding(horizontal = 6.dp).size(64.dp).border(4.dp, Color.White, CircleShape).padding(6.dp)
-                    .background(if (state.capturing) Color.Gray else Color.White, CircleShape)
-                    .clickable(enabled = permitted && !state.capturing) { controller.capture() },
-            )
-            chip(Control.WB)
-            chip(Control.FOCUS)
+        }
+        if (landscape) {
+            Row(Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(vertical = 8.dp)) {
+                SidePanel(state, controller, selected, chip)
+                Column(
+                    Modifier.width(SIDE_BUTTONS).fillMaxHeight(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    FormatButton(state, controller, fontSize = 11.sp)
+                    SettingsMenu(state, controller)
+                    FlipButton(state, controller)
+                    Spacer(Modifier.weight(1f))
+                    ShutterButton(state, controller, permitted)
+                    Spacer(Modifier.weight(1f))
+                    LastPhotoButton(state, 44, showToast)
+                }
+            }
+        } else {
+            Column(Modifier.fillMaxSize()) {
+                Row(
+                    Modifier.fillMaxWidth().height(40.dp).padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FormatButton(state, controller, fontSize = 13.sp)
+                    Spacer(Modifier.weight(1f))
+                    LastPhotoButton(state, 32, showToast)
+                    FlipButton(state, controller)
+                    SettingsMenu(state, controller)
+                }
+                // プレビューの場所
+                Spacer(Modifier.fillMaxWidth().aspectRatio(3f / 4f))
+
+                // マニュアルパネル（プレビューとシャッターのあいだの黒い所に詰めて置く）
+                ExposureMeter(state.meter, state.meterMode, controller::cycleMeterMode)
+                InfoRow(state)
+                Spacer(Modifier.weight(1f))
+                selected?.let { Dial(it, state, controller, Modifier.fillMaxWidth().height(40.dp).padding(horizontal = 12.dp)) }
+
+                // 項目をシャッターの左右に置く。左右の幅をそろえて、シャッターを真ん中にする
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    chip(this, Control.ISO, 3f)
+                    chip(this, Control.SHUTTER, 3f)
+                    ShutterButton(state, controller, permitted, Modifier.padding(horizontal = 6.dp))
+                    chip(this, Control.WB, 2f)
+                    chip(this, Control.TINT, 2f)
+                    chip(this, Control.FOCUS, 2f)
+                }
+            }
         }
     }
+}
+
+/** カメラの映像と、その上に重ねる表示 */
+@Composable
+private fun Preview(
+    state: CameraUiState,
+    controller: CameraController,
+    permitted: Boolean,
+    selected: Control?,
+    comparing: Boolean,
+    rotation: Int,
+    onRotationChange: (Int) -> Unit,
+    toast: String?,
+    onTextureReady: (SurfaceTexture) -> Unit,
+) {
+    Box(Modifier.fillMaxSize()) {
+        if (permitted) {
+            AndroidView(
+                factory = { ctx ->
+                    TextureView(ctx).apply {
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(s: SurfaceTexture, w: Int, h: Int) =
+                                onTextureReady(s)
+                            override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) {}
+                            override fun onSurfaceTextureDestroyed(s: SurfaceTexture) = true
+                            // 映像が届くたびに向きを確かめる。横向きのまま左右を入れ替えたときは大きさが変わらず、
+                            // 画面が変わった知らせ（DisplayListener）では、まだ前の向きが返ることがある
+                            override fun onSurfaceTextureUpdated(s: SurfaceTexture) {
+                                display?.let { onRotationChange(it.rotation) }
+                            }
+                        }
+                        addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> rotatePreview(tag as? Int) }
+                    }
+                },
+                update = { view ->
+                    view.tag = rotation
+                    view.rotatePreview(rotation)
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Text("カメラの使用を許可してください", color = Color.White, modifier = Modifier.align(Alignment.Center))
+        }
+
+        state.peaking?.let {
+            Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+        }
+        if (state.showGrid) Grid(Modifier.fillMaxSize())
+        if (state.showLevel) LevelOverlay(rotation * 90, Modifier.fillMaxSize())
+
+        // タップ：色の項目を選んでいればグレーと比べる所を決め、ピントを選んでいればピントを合わせ、ほかは明るさを測る
+        Box(
+            Modifier.fillMaxSize().pointerInput(selected, permitted) {
+                if (!permitted) return@pointerInput
+                detectTapGestures { offset ->
+                    val point = PreviewPoint(
+                        (offset.x / size.width).coerceIn(0f, 1f),
+                        (offset.y / size.height).coerceIn(0f, 1f),
+                    )
+                    when (selected) {
+                        Control.WB, Control.TINT -> controller.setColorPoint(point)
+                        Control.FOCUS -> controller.focusAt(point)
+                        else -> controller.setMeterPoint(point)
+                    }
+                }
+            },
+        )
+        PreviewMarks(state, controller, comparing)
+
+        state.histogram?.let { histogram ->
+            HistogramView(histogram, Modifier.align(Alignment.TopStart).padding(10.dp))
+        }
+        LensSelector(state, controller, Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp))
+        if (comparing) {
+            GrayComparison(
+                state.colorSample, onMatch = { controller.matchWhite() },
+                Modifier.align(Alignment.BottomEnd).padding(end = 6.dp, bottom = 8.dp),
+            )
+        }
+
+        // 撮ったときに一瞬暗くする
+        var blink by remember { mutableStateOf(false) }
+        LaunchedEffect(state.shutterCount) {
+            if (state.shutterCount == 0) return@LaunchedEffect
+            blink = true
+            delay(90)
+            blink = false
+        }
+        if (blink) Box(Modifier.fillMaxSize().background(Color.Black))
+
+        if (toast != null) {
+            Text(
+                toast, color = Color.White, fontSize = 13.sp, lineHeight = 18.sp, textAlign = TextAlign.Center,
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp, start = 20.dp, end = 20.dp)
+                    .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(18.dp))
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+            )
+        }
+    }
+}
+
+/**
+ * 画面を回したぶん、映像を逆に回す。
+ * TextureView の中身は端末を縦に持ったときの向きのまま、画面の大きさに引き伸ばされているので、それも戻す
+ */
+private fun TextureView.rotatePreview(rotation: Int?) {
+    val w = width.toFloat()
+    val h = height.toFloat()
+    if (w == 0f || h == 0f) return
+    val values = when (rotation) {
+        Surface.ROTATION_90 -> floatArrayOf(0f, w / h, 0f, -h / w, 0f, h, 0f, 0f, 1f)
+        Surface.ROTATION_180 -> floatArrayOf(-1f, 0f, w, 0f, -1f, h, 0f, 0f, 1f)
+        Surface.ROTATION_270 -> floatArrayOf(0f, -w / h, w, h / w, 0f, 0f, 0f, 0f, 1f)
+        else -> null
+    }
+    setTransform(Matrix().apply { values?.let(::setValues) })
+}
+
+/** 三分割のグリッド */
+@Composable
+private fun Grid(modifier: Modifier) {
+    Canvas(modifier) {
+        val color = Color.White.copy(alpha = 0.35f)
+        for (i in 1..2) {
+            val x = size.width * i / 3
+            val y = size.height * i / 3
+            drawLine(color, Offset(x, 0f), Offset(x, size.height), 0.5.dp.toPx())
+            drawLine(color, Offset(0f, y), Offset(size.width, y), 0.5.dp.toPx())
+        }
+    }
+}
+
+/** 横向き：プレビューの横に置く縦長のパネル */
+@Composable
+private fun SidePanel(
+    state: CameraUiState,
+    controller: CameraController,
+    selected: Control?,
+    chip: @Composable (RowScope, Control, Float) -> Unit,
+) {
+    Column(
+        Modifier.width(SIDE_PANEL).fillMaxHeight()
+            .background(Color.White.copy(alpha = 0.06f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 4.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        ExposureMeter(state.meter, state.meterMode, controller::cycleMeterMode, compact = true)
+        InfoColumn(state)
+        // 1 段目は露出、2 段目は色とピント
+        Row(Modifier.fillMaxWidth()) {
+            chip(this, Control.ISO, 1f)
+            chip(this, Control.SHUTTER, 1f)
+        }
+        Row(Modifier.fillMaxWidth()) {
+            chip(this, Control.WB, 1f)
+            chip(this, Control.TINT, 1f)
+            chip(this, Control.FOCUS, 1f)
+        }
+        if (selected != null) {
+            Dial(selected, state, controller, Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 4.dp))
+            selected.tapHint?.let {
+                Text(it, Modifier.fillMaxWidth(), color = Color.White.copy(alpha = 0.7f), fontSize = 10.sp,
+                    lineHeight = 13.sp, textAlign = TextAlign.Center)
+            }
+        }
+    }
+}
+
+/** 上のバーなどに置く、丸い地のボタン */
+@Composable
+private fun PillButton(
+    text: String, onClick: () -> Unit, modifier: Modifier = Modifier,
+    enabled: Boolean = true, highlighted: Boolean = false, fontSize: TextUnit = 12.sp,
+) {
+    Text(
+        text,
+        color = if (highlighted) Color.Black else Color.White,
+        fontSize = fontSize, fontWeight = FontWeight.Bold, maxLines = 1,
+        modifier = modifier
+            .background(if (highlighted) Color.Yellow else Color.White.copy(alpha = 0.15f), RoundedCornerShape(50))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+    )
+}
+
+/** 保存形式。JPEG → RAW → RAW+JPEG の順に切り替える（RAW を使えないカメラでは JPEG のまま） */
+@Composable
+private fun FormatButton(state: CameraUiState, controller: CameraController, fontSize: TextUnit) {
+    val all = CaptureFormat.entries
+    PillButton(
+        state.format.title, { controller.setFormat(all[(all.indexOf(state.format) + 1) % all.size]) },
+        highlighted = state.format.raw, fontSize = fontSize,
+    )
+}
+
+/** 表示の設定 */
+@Composable
+private fun SettingsMenu(state: CameraUiState, controller: CameraController) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        PillButton("設定", { open = true })
+        DropdownMenu(open, { open = false }, Modifier.background(Color(0xFF2C2C2E))) {
+            @Composable
+            fun item(title: String, checked: Boolean, onClick: () -> Unit) = DropdownMenuItem(
+                text = { Text((if (checked) "✓ " else "　 ") + title, color = Color.White, fontSize = 15.sp) },
+                onClick = onClick,
+                modifier = Modifier.semantics { contentDescription = "$title ${if (checked) "オン" else "オフ"}" },
+            )
+            item("グリッド", state.showGrid) { controller.setShowGrid(!state.showGrid) }
+            item("水準器", state.showLevel) { controller.setShowLevel(!state.showLevel) }
+            item("ヒストグラム", state.showHistogram) { controller.setShowHistogram(!state.showHistogram) }
+            item("ピーキング", state.showPeaking) { controller.setShowPeaking(!state.showPeaking) }
+            HorizontalDivider(color = Color.White.copy(alpha = 0.2f))
+            for (mode in MeterMode.entries) {
+                item("測り方：${mode.title}", state.meterMode == mode) { controller.setMeterMode(mode) }
+            }
+        }
+    }
+}
+
+/** 最後に撮った写真。押すとほかのアプリで開く（まだ撮っていなければ写真のアプリを開く） */
+@Composable
+private fun LastPhotoButton(state: CameraUiState, size: Int, onMessage: (String) -> Unit) {
+    val context = LocalContext.current
+    val photo = state.lastPhoto
+    val modifier = Modifier.size(size.dp).clip(RoundedCornerShape(6.dp)).background(Color.White.copy(alpha = 0.12f))
+        .clickable {
+            val intent = if (photo != null) {
+                Intent(Intent.ACTION_VIEW).setDataAndType(photo.uri, photo.mime)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } else {
+                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_GALLERY)
+            }
+            try {
+                context.startActivity(intent)
+            } catch (e: ActivityNotFoundException) {
+                onMessage("写真を開けるアプリがありません。")
+            }
+        }
+        .semantics { contentDescription = "写真のアプリを開く" }
+    val thumbnail = photo?.thumbnail
+    if (thumbnail != null) {
+        Image(thumbnail.asImageBitmap(), null, modifier, contentScale = ContentScale.Crop)
+    } else {
+        Box(modifier)
+    }
+}
+
+@Composable
+private fun ShutterButton(state: CameraUiState, controller: CameraController, permitted: Boolean, modifier: Modifier = Modifier) {
+    Box(
+        modifier.size(64.dp).border(4.dp, Color.White, CircleShape).padding(6.dp)
+            .background(if (state.capturing) Color.Gray else Color.White, CircleShape)
+            .clickable(enabled = permitted && !state.capturing) { controller.capture() }
+            .semantics { contentDescription = "シャッター" },
+    )
 }
 
 /** 背面と前面を切り替える。切り替える先がなければ何も出さない */
@@ -255,13 +534,8 @@ private fun FlipButton(state: CameraUiState, controller: CameraController) {
     val current = state.lenses.firstOrNull { it.id == state.lensId }
     val target = state.lenses.firstOrNull { current != null && it.front != current.front }
     if (target == null) return
-    Text(
-        if (target.front) "前面へ" else "背面へ",
-        color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold,
-        modifier = Modifier
-            .background(Color.White.copy(alpha = 0.12f), RoundedCornerShape(50))
-            .clickable(enabled = !state.capturing) { controller.selectLens(target.id) }
-            .padding(horizontal = 10.dp, vertical = 5.dp),
+    PillButton(
+        if (target.front) "前面へ" else "背面へ", { controller.selectLens(target.id) }, enabled = !state.capturing,
     )
 }
 
@@ -295,97 +569,132 @@ private fun LensSelector(state: CameraUiState, controller: CameraController, mod
 
 @Composable
 private fun Chip(control: Control, state: CameraUiState, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
-    val available = when (control) {
-        Control.ISO, Control.SHUTTER -> state.capabilities.manualSensor
-        Control.WB -> state.capabilities.manualWhiteBalance
-        Control.FOCUS -> state.capabilities.manualFocus
-    }
+    val available = control.isAvailable(state.capabilities)
     Column(
         modifier
-            .padding(horizontal = 2.dp)
+            .padding(horizontal = 1.dp)
             .background(if (selected) Color.White.copy(alpha = 0.16f) else Color.Transparent, RoundedCornerShape(8.dp))
             .clickable(enabled = available, onClick = onClick)
             .padding(vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         val alpha = if (available) 1f else 0.35f
-        val title = if (control == Control.WB && state.manual.tint != 0) "WB ティント${tintText(state.manual.tint)}" else control.title
-        Text(title, color = Color.White.copy(alpha = 0.7f * alpha), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-        Text(
-            valueText(control, state.manual),
-            color = Color.White.copy(alpha = alpha),
-            fontSize = 14.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.SemiBold,
-        )
+        FitText(control.title, Color.White.copy(alpha = 0.7f * alpha), size = 10, lineHeight = 14)
+        FitText(valueText(control, state.manual), Color.White.copy(alpha = alpha), size = 14, lineHeight = 19, FontFamily.Monospace)
     }
+}
+
+/** 幅に収まらないときは、収まるまで字を小さくする（1 行だけ） */
+@Composable
+private fun FitText(text: String, color: Color, size: Int, lineHeight: Int, family: FontFamily = FontFamily.Default) {
+    // 字の数が変わったら、元の大きさからやり直す
+    var scale by remember(text.length) { mutableFloatStateOf(1f) }
+    Text(
+        text, color = color, fontSize = size.sp * scale, lineHeight = lineHeight.sp, fontFamily = family,
+        fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false,
+        onTextLayout = { if (it.didOverflowWidth && scale > 0.6f) scale *= 0.93f },
+    )
 }
 
 private fun valueText(control: Control, m: ManualSettings): String = when (control) {
     Control.ISO -> m.iso?.toString() ?: "--"
     Control.SHUTTER -> m.shutter?.let(ExposureScale::shutterLabel) ?: "--"
     Control.WB -> m.kelvin?.let { "${it}K" } ?: "--"
+    Control.TINT -> tintText(m.tint)
     // ディオプターを距離に直す（0 は無限遠）
-    Control.FOCUS -> m.focus?.let { if (it < 0.01f) "∞" else "%.2fm".format(1 / it) } ?: "--"
+    Control.FOCUS -> m.focus?.let {
+        when {
+            it < 0.01f -> "∞"
+            it <= 0.1f -> "%.0fm".format(1 / it)
+            else -> "%.2fm".format(1 / it)
+        }
+    } ?: "--"
 }
 
-/** 項目ごとのダイヤル（段階に吸い付くスライダー） */
+/** 項目ごとのダイヤル */
 @Composable
-private fun Dial(control: Control, state: CameraUiState, controller: CameraController) {
+private fun Dial(control: Control, state: CameraUiState, controller: CameraController, modifier: Modifier) {
     val caps = state.capabilities
     val m = state.manual
-    val colors = SliderDefaults.colors(thumbColor = Color.Yellow, activeTrackColor = Color.White, inactiveTrackColor = Color.White.copy(alpha = 0.3f))
-    val modifier = Modifier.fillMaxWidth().height(40.dp).padding(horizontal = 16.dp)
-    when (control) {
-        Control.ISO -> {
-            val stops = caps.isoStops
-            val index = ExposureScale.nearestIndex((m.iso ?: stops.first()).toDouble(), stops.map { it.toDouble() })
-            Slider(
-                value = index.toFloat(),
-                onValueChange = { controller.setISO(stops[it.roundToInt().coerceIn(stops.indices)]) },
-                valueRange = 0f..(stops.size - 1).toFloat(),
-                steps = (stops.size - 2).coerceAtLeast(0),
-                colors = colors, modifier = modifier,
+    // 項目が変わったら、なぞっている途中の値を引き継がない
+    key(control) {
+        when (control) {
+            Control.ISO -> {
+                val stops = caps.isoStops
+                RulerDial(
+                    control.title,
+                    ExposureScale.nearestIndex((m.iso ?: stops.first()).toDouble(), stops.map { it.toDouble() }).toDouble(),
+                    { controller.setISO(stops[it.roundToInt()]) },
+                    0.0..(stops.size - 1).toDouble(), tickInterval = 1.0, modifier,
+                    majorEvery = 3, snap = 1.0, tickSpacing = 16.dp,
+                )
+            }
+            Control.SHUTTER -> {
+                val stops = caps.shutterStops
+                RulerDial(
+                    control.title,
+                    ExposureScale.nearestIndex(m.shutter ?: stops.first(), stops).toDouble(),
+                    { controller.setShutter(stops[it.roundToInt()]) },
+                    0.0..(stops.size - 1).toDouble(), tickInterval = 1.0, modifier,
+                    majorEvery = 3, snap = 1.0, tickSpacing = 16.dp,
+                )
+            }
+            Control.WB -> RulerDial(
+                control.title, (m.kelvin ?: 5500).toDouble(), { controller.setKelvin(it.roundToInt()) },
+                2500.0..9000.0, tickInterval = 100.0, modifier, majorEvery = 10, snap = 50.0, tickSpacing = 8.dp,
             )
-        }
-        Control.SHUTTER -> {
-            val stops = caps.shutterStops
-            val index = ExposureScale.nearestIndex(m.shutter ?: stops.first(), stops)
-            Slider(
-                value = index.toFloat(),
-                onValueChange = { controller.setShutter(stops[it.roundToInt().coerceIn(stops.indices)]) },
-                valueRange = 0f..(stops.size - 1).toFloat(),
-                steps = (stops.size - 2).coerceAtLeast(0),
-                colors = colors, modifier = modifier,
+            // マイナスは緑、プラスはマゼンタに寄る。どちらへ回すかがわかるように目盛りに色を付ける
+            Control.TINT -> RulerDial(
+                control.title, m.tint.toDouble(), { controller.setTint(it.roundToInt()) },
+                TINT_RANGE.first.toDouble()..TINT_RANGE.last.toDouble(), tickInterval = 5.0, modifier,
+                majorEvery = 10, snap = 1.0, tickSpacing = 10.dp,
+                tickColor = { if (it < -0.5) Color.Green else if (it > 0.5) Magenta else Color.White },
             )
-        }
-        Control.WB -> Slider(
-            value = (m.kelvin ?: 5500).toFloat(),
-            onValueChange = { controller.setKelvin((it / 100).roundToInt() * 100) },
-            valueRange = 2500f..9000f,
-            colors = colors, modifier = modifier,
-        )
-        Control.FOCUS -> Slider(
             // 左が近く、右が無限遠
-            value = caps.minFocusDiopters - (m.focus ?: 0f),
-            onValueChange = { controller.setFocus((caps.minFocusDiopters - it).coerceAtLeast(0f)) },
-            valueRange = 0f..caps.minFocusDiopters.coerceAtLeast(0.01f),
-            colors = colors, modifier = modifier,
-        )
+            Control.FOCUS -> {
+                val nearest = caps.minFocusDiopters.coerceAtLeast(0.01f)
+                RulerDial(
+                    control.title, (1 - (m.focus ?: 0f) / nearest).toDouble().coerceIn(0.0, 1.0),
+                    { controller.setFocus((nearest * (1 - it)).toFloat()) },
+                    0.0..1.0, tickInterval = 0.02, modifier, tickSpacing = 8.dp,
+                )
+            }
+        }
     }
 }
 
 /** F 値と露出値（EV） */
-@Composable
-private fun InfoRow(state: CameraUiState) {
+private fun infoItems(state: CameraUiState): List<Pair<String, String>> {
     val m = state.manual
     val aperture = state.capabilities.aperture
     val settings = if (m.shutter != null && m.iso != null) ExposureScale.settingsEV(aperture, m.shutter, m.iso) else null
     val scene = state.meter?.takeIf { !it.crushed }?.let { reading -> settings?.plus(reading.offset) }
+    return listOf(
+        "F値（固定）" to if (aperture > 0) "f/%.2g".format(aperture) else "--",
+        "設定 EV" to (settings?.let { "%.1f".format(it) } ?: "--"),
+        "被写体 EV" to (scene?.let { "%.1f".format(it) } ?: "--"),
+    )
+}
+
+@Composable
+private fun InfoRow(state: CameraUiState) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-        Info("F値（固定）", if (aperture > 0) "f/%.2g".format(aperture) else "--")
-        Info("設定 EV", settings?.let { "%.1f".format(it) } ?: "--")
-        Info("被写体 EV", scene?.let { "%.1f".format(it) } ?: "--")
+        for ((title, value) in infoItems(state)) Info(title, value)
+    }
+}
+
+/** 横向きのパネルでは縦に並べる */
+@Composable
+private fun InfoColumn(state: CameraUiState) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+        for ((title, value) in infoItems(state)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(title, Modifier.weight(1f), color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp,
+                    lineHeight = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text(value, color = Color.White, fontSize = 13.sp, lineHeight = 15.sp,
+                    fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+            }
+        }
     }
 }
 
@@ -424,7 +733,7 @@ private fun HistogramView(histogram: Histogram, modifier: Modifier = Modifier) {
 
 /** 露出計（−3〜+3 EV）。18% グレーに写る明るさが 0。測り方のボタンを押すと次の測り方にする */
 @Composable
-private fun ExposureMeter(reading: MeterReading?, mode: MeterMode, onModeClick: () -> Unit) {
+private fun ExposureMeter(reading: MeterReading?, mode: MeterMode, onModeClick: () -> Unit, compact: Boolean = false) {
     val offset = reading?.offset
     val value = offset ?: 0f
     val correct = abs(value) < 1f / 6
@@ -434,8 +743,8 @@ private fun ExposureMeter(reading: MeterReading?, mode: MeterMode, onModeClick: 
         over -> Color.Red
         else -> Color.Yellow
     }
-    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.size(width = 112.dp, height = 40.dp)) {
+    val numbers = @Composable { modifier: Modifier ->
+        Column(modifier.height(40.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     when { offset == null -> "測光中"; correct -> "適正"; value > 0 -> "明るい"; else -> "暗い" },
@@ -462,7 +771,9 @@ private fun ExposureMeter(reading: MeterReading?, mode: MeterMode, onModeClick: 
                 lineHeight = 24.sp,
             )
         }
-        Canvas(Modifier.weight(1f).height(28.dp)) {
+    }
+    val bar = @Composable { modifier: Modifier ->
+        Canvas(modifier.height(28.dp)) {
             val inset = 12.dp.toPx()
             val width = size.width - inset * 2
             fun x(v: Float) = inset + (v + 3f) / 6f * width
@@ -483,11 +794,22 @@ private fun ExposureMeter(reading: MeterReading?, mode: MeterMode, onModeClick: 
             drawLine(Color.White, Offset(x(0f), top - 3), Offset(x(0f), top + bar + 1), strokeWidth = 4f)
         }
     }
+    if (compact) {
+        Column(Modifier.fillMaxWidth()) {
+            numbers(Modifier.fillMaxWidth().padding(horizontal = 8.dp))
+            bar(Modifier.fillMaxWidth())
+        }
+    } else {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            numbers(Modifier.width(112.dp))
+            bar(Modifier.weight(1f))
+        }
+    }
 }
 
-/** プレビューに重ねる印：測っている点（何段明るいかとゾーン）と、タップした所の印 */
+/** プレビューに重ねる印：測っている点（何段明るいかとゾーン）か色を比べる点と、ピントを合わせた所の枠 */
 @Composable
-private fun PreviewMarks(state: CameraUiState, controller: CameraController) {
+private fun PreviewMarks(state: CameraUiState, controller: CameraController, comparing: Boolean) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val density = LocalDensity.current
         val widthPx = with(density) { maxWidth.toPx() }
@@ -496,7 +818,13 @@ private fun PreviewMarks(state: CameraUiState, controller: CameraController) {
             IntOffset((p.x * widthPx - size / 2).roundToInt(), (p.y * heightPx - size / 2).roundToInt())
 
         val meterPoint = state.meterPoint ?: if (state.meterMode == MeterMode.SPOT) PreviewPoint(0.5f, 0.5f) else null
-        if (meterPoint != null) {
+        if (comparing) {
+            // 色を合わせているあいだは、測光の点の代わりに、色を比べる点を出す
+            val ring = with(density) { 26.dp.toPx() }
+            Box(
+                Modifier.offset { position(state.colorPoint, ring) }.size(26.dp).border(2.dp, Color.White, CircleShape),
+            )
+        } else if (meterPoint != null) {
             val ring = with(density) { 22.dp.toPx() }
             Box(
                 Modifier.offset { position(meterPoint, ring) }.size(22.dp)
@@ -525,7 +853,7 @@ private fun PreviewMarks(state: CameraUiState, controller: CameraController) {
             }
         }
 
-        // タップした所の印：WB は白い丸、ピントは黄色の四角。少しして消える
+        // ピントを合わせた所の枠。少しして消える
         val marker = state.tapMarker
         var visible by remember { mutableStateOf(false) }
         LaunchedEffect(marker?.id) {
@@ -534,17 +862,9 @@ private fun PreviewMarks(state: CameraUiState, controller: CameraController) {
             delay(1200)
             visible = false
         }
-        if (marker != null && (visible || (!marker.whiteBalance && state.focusing))) {
-            val sizeDp = if (marker.whiteBalance) 44.dp else 72.dp
-            val sizePx = with(density) { sizeDp.toPx() }
-            Box(
-                Modifier.offset { position(marker.point, sizePx) }.size(sizeDp)
-                    .border(
-                        if (marker.whiteBalance) 2.dp else 1.5.dp,
-                        if (marker.whiteBalance) Color.White else Color.Yellow,
-                        if (marker.whiteBalance) CircleShape else RoundedCornerShape(0.dp),
-                    ),
-            )
+        if (marker != null && (visible || state.focusing)) {
+            val side = with(density) { 72.dp.toPx() }
+            Box(Modifier.offset { position(marker.point, side) }.size(72.dp).border(1.5.dp, Color.Yellow))
         }
     }
 }
