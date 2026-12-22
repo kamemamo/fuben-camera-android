@@ -68,7 +68,7 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 |---|---|
 | `app/src/main/java/com/mamoru/procam/CameraController.kt` | Camera2 でのカメラ制御、手動の値の固定、露出計・ヒストグラム・ピーキング、色の測定と WB の合わせ、タップでのピント、撮影と保存 |
 | `app/src/main/java/com/mamoru/procam/MainActivity.kt` | 画面（Jetpack Compose） |
-| `app/src/main/java/com/mamoru/procam/RulerDial.kt` | 目盛りのダイヤル |
+| `app/src/main/java/com/mamoru/procam/ArcDial.kt` | 円弧のダイヤル |
 | `app/src/main/java/com/mamoru/procam/GrayComparison.kt` | 写った色とグレーを比べるパネル |
 | `app/src/main/java/com/mamoru/procam/Level.kt` | 水準器 |
 | `app/src/main/java/com/mamoru/procam/ExposureScale.kt` | ISO・シャッタースピードの段階と、露出値の計算 |
