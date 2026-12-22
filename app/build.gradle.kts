@@ -21,8 +21,8 @@ android {
         minSdk = 29
         // Google Play は新しいアプリに API 36 以上を求める
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
     }
 
     signingConfigs {
