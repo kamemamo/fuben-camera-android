@@ -234,10 +234,10 @@ private fun CameraScreen(
         if (landscape) {
             val side = Modifier.width((screenWidth - previewWidth) / 2 - 8.dp).height(screenHeight - radius - 6.dp)
                 .padding(top = 8.dp)
-            // 左：何を動かすか、いまの明るさ
+            // 左：いまの明るさ、何を動かすか
             Column(side.align(Alignment.TopStart), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                picker(Modifier.fillMaxWidth())
                 ExposureMeter(state.meter, state.meterMode, controller::cycleMeterMode, compact = true)
+                picker(Modifier.fillMaxWidth())
                 Spacer(Modifier.weight(1f))
                 ValueLabel(group, Corner.LEFT, state, Modifier.padding(start = 8.dp))
             }
@@ -265,8 +265,8 @@ private fun CameraScreen(
                 SettingsMenu(state, controller)
             }
             Column(Modifier.fillMaxWidth().padding(top = TOP_BAR + previewHeight + 2.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                picker(Modifier.width(228.dp))
                 ExposureMeter(state.meter, state.meterMode, controller::cycleMeterMode)
+                picker(Modifier.width(228.dp))
             }
             Row(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 14.dp).padding(bottom = radius + 2.dp),
