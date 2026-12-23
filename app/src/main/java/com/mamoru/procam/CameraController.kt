@@ -92,6 +92,8 @@ data class Capabilities(
     val maxShutter: Double = 1.0 / 3,
     /** いちばん近くでピントが合う距離（ディオプター。0 はピント固定） */
     val minFocusDiopters: Float = 0f,
+    /** ピントを動かす仕組みがないカメラ（前面カメラに多い） */
+    val fixedFocus: Boolean = false,
     val aperture: Float = 0f,
 ) {
     val manualFocus: Boolean get() = manualSensor && minFocusDiopters > 0f
@@ -631,6 +633,8 @@ class CameraController(private val context: Context) {
             // 1 秒より長い露光はプレビューが止まるので、ここでは 1 秒までにする
             maxShutter = min((exposure?.upper ?: 333_000_000L) / 1e9, 1.0),
             minFocusDiopters = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f,
+            // 値を教えてくれないカメラ（null）は、固定とは言い切れない
+            fixedFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) == 0f,
             aperture = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull() ?: 0f,
         )
     }

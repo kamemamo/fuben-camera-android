@@ -57,6 +57,7 @@ val ARC_TOUCH_MARGIN = 14.dp
  * @param radius 帯の外側の半径
  * @param tickInterval 目盛り 1 本あたりの値
  * @param degreesPerTick 目盛り 1 本あたりの角度。輪が小さいときは、数字が重ならないように広げる
+ * @param onDisabledTouch 動かせないとき（enabled が false）に輪に触れたら呼ぶ
  * @param snap 値を丸める単位（null なら連続）
  * @param tickLabel 目盛りに付ける数字（null なら短い目盛りだけ）。引数は端から数えた番号と値
  * @param tickColor 目盛りの色（値ごと）
@@ -74,12 +75,14 @@ fun ArcDial(
     degreesPerTick: Double,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    onDisabledTouch: () -> Unit = {},
     snap: Double? = null,
     tickLabel: (Int, Double) -> String?,
     tickColor: (Double) -> Color = { Color.White },
 ) {
     val current by rememberUpdatedState(value)
     val change by rememberUpdatedState(onValueChange)
+    val disabledTouch by rememberUpdatedState(onDisabledTouch)
     // なぞっているあいだの、丸める前の値（輪が指に遅れずついてくるように、こちらで描く）
     var dragValue by remember { mutableStateOf<Double?>(null) }
     val degreesPerUnit = degreesPerTick * (130.dp / radius).coerceIn(1f, 1.4f) / tickInterval
@@ -95,7 +98,6 @@ fun ArcDial(
             // 画面の左右の端からなぞると「戻る」になるので、輪の所だけ止める
             .systemGestureExclusion()
             .pointerInput(corner, radius, range, degreesPerUnit, snap, enabled) {
-                if (!enabled) return@pointerInput
                 val outer = size.width.toFloat()
                 val inner = (radius - bandWidth(radius) - ARC_TOUCH_MARGIN).toPx()
                 val center = Offset(if (corner == Corner.LEFT) 0f else size.width.toFloat(), size.height.toFloat())
@@ -104,6 +106,10 @@ fun ArcDial(
                     // 帯から外れた所（角の内側と外側）では回さない
                     if ((down.position - center).getDistance() !in inner..outer) return@awaitEachGesture
                     down.consume()
+                    if (!enabled) {
+                        disabledTouch()
+                        return@awaitEachGesture
+                    }
                     var previous = down.position - center
                     var turned = current
                     var sent = current

@@ -160,6 +160,18 @@ private enum class ControlGroup(val title: String, val left: Control, val right:
     FOCUS("ピント", Control.FOCUS, Control.FOCUS, "プレビューをタップすると、そこにピントを合わせます");
 
     fun control(corner: Corner) = if (corner == Corner.LEFT) left else right
+
+    /** この組を手動で動かせないカメラのとき、その理由（動かせるときと、カメラを開く前は null） */
+    fun unavailableReason(state: CameraUiState): String? {
+        val caps = state.capabilities
+        if (state.lensId == null || left.isAvailable(caps)) return null
+        return when (this) {
+            EXPOSURE -> "このカメラは、ISO とシャッタースピードの手動操作に対応していません。明るさは自動で決まります"
+            COLOR -> "このカメラは、色の手動操作に対応していません。色は自動で決まります"
+            FOCUS -> if (caps.fixedFocus) "このカメラは、ピントの位置が固定されていて動かせません"
+                else "このカメラは、ピントの手動操作に対応していません。自動で合います"
+        }
+    }
 }
 
 /** 縦向きで、上のバーの高さ */
@@ -189,9 +201,13 @@ private fun CameraScreen(
     LaunchedEffect(rotation) { controller.setDisplayRotation(rotation) }
     LaunchedEffect(state.messageId) { state.message?.let(showToast) }
     LaunchedEffect(toastId) {
-        delay(2500)
+        // 長い文は、読み終わるまで出しておく
+        delay(if ((toast?.length ?: 0) > 32) 5000 else 2500)
         toast = null
     }
+    // 動かせない組を開いたら、故障と間違えないように理由を出す
+    val unavailable = group.unavailableReason(state)
+    LaunchedEffect(state.lensId, group) { unavailable?.let(showToast) }
     val comparing = group == ControlGroup.COLOR && state.capabilities.manualWhiteBalance
     LaunchedEffect(comparing) { controller.setComparing(comparing) }
 
@@ -228,7 +244,7 @@ private fun CameraScreen(
         val picker = @Composable { modifier: Modifier ->
             GroupPicker(group, modifier) {
                 group = it
-                it.hint?.let(showToast)
+                if (it.unavailableReason(state) == null) it.hint?.let(showToast)
             }
         }
         if (landscape) {
@@ -286,8 +302,9 @@ private fun CameraScreen(
         }
 
         // 左右の下の角：円弧のダイヤルと、その内側のボタン
-        GroupDial(group, Corner.LEFT, radius, state, controller, Modifier.align(Alignment.BottomStart))
-        GroupDial(group, Corner.RIGHT, radius, state, controller, Modifier.align(Alignment.BottomEnd))
+        val onUnavailable = { unavailable?.let(showToast) ?: Unit }
+        GroupDial(group, Corner.LEFT, radius, state, controller, onUnavailable, Modifier.align(Alignment.BottomStart))
+        GroupDial(group, Corner.RIGHT, radius, state, controller, onUnavailable, Modifier.align(Alignment.BottomEnd))
         LastPhotoButton(state, if (radius < 125.dp) 34 else 38, showToast,
             Modifier.align(Alignment.BottomStart).padding(start = 10.dp, bottom = 10.dp))
         FlipButton(state, controller, if (radius < 125.dp) 37 else 42, Modifier.align(Alignment.BottomEnd).padding(end = 8.dp, bottom = 8.dp))
@@ -448,7 +465,8 @@ private fun GroupPicker(group: ControlGroup, modifier: Modifier, onSelect: (Cont
 @Composable
 private fun ValueLabel(group: ControlGroup, corner: Corner, state: CameraUiState, modifier: Modifier = Modifier) {
     val control = group.control(corner)
-    val alpha = if (control.isAvailable(state.capabilities)) 1f else 0.35f
+    val available = control.isAvailable(state.capabilities)
+    val alpha = if (available) 1f else 0.35f
     val title = when {
         control != Control.FOCUS -> control.title
         corner == Corner.LEFT -> "大まか"
@@ -458,8 +476,9 @@ private fun ValueLabel(group: ControlGroup, corner: Corner, state: CameraUiState
     Row(modifier.clearAndSetSemantics {}, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
         Text(title, Modifier.alignByBaseline(), color = Color.White.copy(alpha = 0.7f * alpha), fontSize = 12.sp,
             lineHeight = 22.sp, fontWeight = FontWeight.SemiBold)
-        Text(valueText(control, state.manual), Modifier.alignByBaseline(), color = Color.White.copy(alpha = alpha),
-            fontSize = 19.sp, lineHeight = 22.sp, fontWeight = FontWeight.Bold)
+        Text(valueText(control, state), Modifier.alignByBaseline(), color = Color.White.copy(alpha = alpha),
+            // 「非対応」は数字より幅を取るので、真ん中の露出の数字に重ならないように小さくする
+            fontSize = if (available) 19.sp else 14.sp, lineHeight = 22.sp, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -597,7 +616,18 @@ private fun LensSelector(state: CameraUiState, controller: CameraController, mod
     }
 }
 
-private fun valueText(control: Control, m: ManualSettings): String = when (control) {
+private fun valueText(control: Control, state: CameraUiState): String {
+    val caps = state.capabilities
+    return when {
+        control.isAvailable(caps) -> manualText(control, state.manual)
+        // カメラを開くまでは、対応しているかわからない
+        state.lensId == null -> "--"
+        control == Control.FOCUS && caps.fixedFocus -> "固定"
+        else -> "非対応"
+    }
+}
+
+private fun manualText(control: Control, m: ManualSettings): String = when (control) {
     Control.ISO -> m.iso?.toString() ?: "--"
     Control.SHUTTER -> m.shutter?.let(ExposureScale::shutterLabel) ?: "--"
     Control.WB -> m.kelvin?.let { "${it}K" } ?: "--"
@@ -615,13 +645,14 @@ private fun valueText(control: Control, m: ManualSettings): String = when (contr
 /** 円弧のダイヤル。組と左右で、動かす項目が決まる */
 @Composable
 private fun GroupDial(
-    group: ControlGroup, corner: Corner, radius: Dp, state: CameraUiState, controller: CameraController, modifier: Modifier,
+    group: ControlGroup, corner: Corner, radius: Dp, state: CameraUiState, controller: CameraController,
+    onUnavailable: () -> Unit, modifier: Modifier,
 ) {
     val control = group.control(corner)
     val caps = state.capabilities
     val m = state.manual
     val enabled = control.isAvailable(caps)
-    val text = valueText(control, m)
+    val text = valueText(control, state)
     // 項目が変わったら、なぞっている途中の値を引き継がない
     key(control) {
         when (control) {
@@ -632,7 +663,7 @@ private fun GroupDial(
                     corner, radius, control.title, text,
                     ExposureScale.nearestIndex(m.shutter ?: stops.first(), stops).toDouble(),
                     { controller.setShutter(stops[it.roundToInt()]) },
-                    0.0..(stops.size - 1).toDouble(), tickInterval = 1.0, degreesPerTick = 7.0, modifier, enabled,
+                    0.0..(stops.size - 1).toDouble(), tickInterval = 1.0, degreesPerTick = 7.0, modifier, enabled, onUnavailable,
                     snap = 1.0,
                     tickLabel = { i, _ ->
                         val seconds = stops[i]
@@ -650,7 +681,7 @@ private fun GroupDial(
                     corner, radius, control.title, text,
                     ExposureScale.nearestIndex((m.iso ?: stops.first()).toDouble(), stops.map { it.toDouble() }).toDouble(),
                     { controller.setISO(stops[it.roundToInt()]) },
-                    0.0..(stops.size - 1).toDouble(), tickInterval = 1.0, degreesPerTick = 7.0, modifier, enabled,
+                    0.0..(stops.size - 1).toDouble(), tickInterval = 1.0, degreesPerTick = 7.0, modifier, enabled, onUnavailable,
                     snap = 1.0,
                     tickLabel = { i, _ -> if (isFullStop(ExposureScale.isoStops.indexOf(stops[i]))) "${stops[i]}" else null },
                 )
@@ -658,7 +689,7 @@ private fun GroupDial(
             Control.WB -> ArcDial(
                 corner, radius, control.title, text,
                 (m.kelvin ?: 5500).toDouble(), { controller.setKelvin(it.roundToInt()) },
-                2500.0..9000.0, tickInterval = 100.0, degreesPerTick = 4.2, modifier, enabled, snap = 50.0,
+                2500.0..9000.0, tickInterval = 100.0, degreesPerTick = 4.2, modifier, enabled, onUnavailable, snap = 50.0,
                 tickLabel = { i, v -> if (i % 5 == 0) "${v.roundToInt()}" else null },
             )
             // マイナスは緑、プラスはマゼンタに寄る。どちらへ回すかがわかるように目盛りに色を付ける
@@ -666,7 +697,7 @@ private fun GroupDial(
                 corner, radius, control.title, text,
                 m.tint.toDouble(), { controller.setTint(it.roundToInt()) },
                 TINT_RANGE.first.toDouble()..TINT_RANGE.last.toDouble(), tickInterval = 5.0, degreesPerTick = 5.0,
-                modifier, enabled, snap = 1.0,
+                modifier, enabled, onUnavailable, snap = 1.0,
                 tickLabel = { _, v -> v.roundToInt().let { if (it % 20 == 0) tintText(it) else null } },
                 tickColor = { if (it < -0.5) Color.Green else if (it > 0.5) Magenta else Color.White },
             )
@@ -679,7 +710,7 @@ private fun GroupDial(
                     (1 - (m.focus ?: 0f) / nearest).toDouble().coerceIn(0.0, 1.0),
                     { controller.setFocus((nearest * (1 - it)).toFloat()) },
                     0.0..1.0, tickInterval = if (coarse) 0.02 else 0.005, degreesPerTick = if (coarse) 4.0 else 6.5,
-                    modifier, enabled,
+                    modifier, enabled, onUnavailable,
                     tickLabel = { i, v ->
                         if (i % (if (coarse) 5 else 4) == 0) distanceLabel(nearest * (1 - v)) else null
                     },
