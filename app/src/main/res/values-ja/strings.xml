@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 日本語の端末に出す文。values/strings.xml と同じ名前をそろえる -->
+<resources>
+    <string name="app_name">不便なカメラ</string>
+
+    <string name="front">前面</string>
+    <string name="average">平均</string>
+    <string name="center_weighted">中央重点</string>
+    <string name="center_weighted_short">中央重点</string>
+    <string name="spot">スポット</string>
+    <string name="too_dark">暗すぎ</string>
+    <string name="at_least">%1$s以上</string>
+    <string name="blown_out">白飛び</string>
+    <string name="crushed">黒つぶれ</string>
+    <string name="zone">ゾーン %1$s</string>
+
+    <string name="camera_operation_failed">カメラの操作に失敗しました（%1$s）</string>
+    <string name="error_code">エラー %1$s</string>
+    <string name="no_camera">使えるカメラが見つかりませんでした。</string>
+    <string name="camera_open_failed">カメラを開けませんでした（エラー %1$d）</string>
+    <string name="camera_setup_failed">カメラの準備に失敗しました（%1$s）</string>
+    <string name="stream_combination">組み合わせ</string>
+    <string name="raw_only">このカメラは RAW と JPEG を同時に撮れないので、RAW だけにします。</string>
+    <string name="raw_to_jpeg">このカメラでは RAW を使えなかったので、JPEG にします。</string>
+    <string name="raw_unsupported">このカメラは RAW に対応していません。</string>
+    <string name="color_not_ready">まだ色を測っています。少し待ってから押してください。</string>
+    <string name="tap_focus_unsupported">このカメラは、タップでピントを合わせられません。</string>
+    <string name="focus_not_found">ピントが合いきりませんでした。いまの位置で固定しました。</string>
+    <string name="focus_not_measured">ピントの位置を測れませんでした。もう一度タップしてください。</string>
+    <string name="focus_measuring">ピントの位置を測っています。もう一度押してください。</string>
+    <string name="color_unreadable">色を読み取れませんでした。</string>
+    <string name="color_too_bright">明るすぎて色を測れません。白い所が飛ばない明るさにしてください。</string>
+    <string name="color_too_dark">暗すぎて色を測れません。もっと明るい白い所をタップしてください。</string>
+    <string name="white_matched">丸の所を白にしました（%1$dK・ティント %2$s）</string>
+    <string name="white_not_matched">合わせきれませんでした。白かグレーの物で試してください。</string>
+    <string name="capture_failed">撮影に失敗しました。</string>
+    <string name="jpeg_save_failed">JPEG を保存できませんでした。</string>
+    <string name="raw_save_failed">RAW（DNG）を保存できませんでした。</string>
+
+    <string name="tint">ティント</string>
+    <string name="focus">ピント</string>
+    <string name="exposure">露出</string>
+    <string name="exposure_short">露出</string>
+    <string name="color">色</string>
+    <string name="coarse">大まか</string>
+    <string name="fine">細かく</string>
+    <string name="focus_coarse">ピント 大まか</string>
+    <string name="focus_fine">ピント 細かく</string>
+    <string name="unsupported">非対応</string>
+    <string name="fixed">固定</string>
+    <string name="color_hint">白かグレーの物をタップし、2 つの色がそろうまで回します</string>
+    <string name="focus_hint">プレビューをタップすると、そこにピントを合わせます</string>
+    <string name="double_image_hint">合わせたい所をタップし、二重の像が重なるまで回します</string>
+    <string name="split_hint">合わせたい所をタップし、上下の像がつながるまで回します</string>
+    <string name="exposure_unavailable">このカメラは、ISO とシャッタースピードの手動操作に対応していません。明るさは自動で決まります</string>
+    <string name="color_unavailable">このカメラは、色の手動操作に対応していません。色は自動で決まります</string>
+    <string name="focus_fixed">このカメラは、ピントの位置が固定されていて動かせません</string>
+    <string name="focus_unavailable">このカメラは、ピントの手動操作に対応していません。自動で合います</string>
+
+    <string name="permission_needed">カメラの使用を許可してください</string>
+    <string name="open_settings">設定を開く</string>
+    <string name="settings">設定</string>
+    <string name="grid">グリッド</string>
+    <string name="level">水準器</string>
+    <string name="histogram">ヒストグラム</string>
+    <string name="peaking">ピーキング</string>
+    <string name="focus_aid_item">ピント：%1$s</string>
+    <string name="aid_none">タップで合わせる</string>
+    <string name="aid_double_image">二重像を重ねる</string>
+    <string name="aid_split">上下の像をつなぐ</string>
+    <string name="metering_item">測り方：%1$s</string>
+    <string name="item_on">%1$s オン</string>
+    <string name="item_off">%1$s オフ</string>
+    <string name="tap_subject">合わせたい所をタップ</string>
+    <string name="shutter">シャッター</string>
+    <string name="to_front">前面へ</string>
+    <string name="to_back">背面へ</string>
+    <string name="aperture">F値（固定）</string>
+    <string name="set_ev">設定 EV</string>
+    <string name="scene_ev">被写体 EV</string>
+    <string name="measuring">測光中</string>
+    <string name="correct">適正</string>
+    <string name="bright">明るい</string>
+    <string name="dark">暗い</string>
+
+    <string name="compare_too_bright">明るすぎて\n比べられません</string>
+    <string name="compare_too_dark">暗すぎて\n比べられません</string>
+    <string name="blue">青</string>
+    <string name="yellow">黄</string>
+    <string name="green">緑</string>
+    <string name="magenta">マゼンタ</string>
+    <string name="match">合わせる</string>
+    <string name="match_description">丸の所を白にする</string>
+    <string name="captured_color">写った色</string>
+    <string name="gray">グレー</string>
+    <string name="comparison">写った色とグレーの比較</string>
+    <string name="comparison_result">写った色はグレーと比べて %1$s</string>
+    <string name="no_cast">偏りなし</string>
+    <string name="list_separator">、</string>
+    <string name="leans_yellow">黄に寄り</string>
+    <string name="leans_blue">青に寄り</string>
+    <string name="leans_magenta">マゼンタに寄り</string>
+    <string name="leans_green">緑に寄り</string>
+
+    <string name="open_gallery">写真のアプリを開く</string>
+    <string name="no_gallery">写真を開けるアプリがありません。</string>
+    <string name="view_last_photo">撮った写真を見る</string>
+    <string name="photo">撮った写真</string>
+    <string name="loading_photo">写真を読み込み中</string>
+    <string name="photo_unavailable">写真を表示できません。\n写真のアプリで確かめてください。</string>
+    <string name="close">閉じる</string>
+    <string name="all_photos">一覧</string>
+    <string name="share">共有</string>
+    <string name="no_picker">写真を選ぶ画面を開けませんでした。</string>
+    <string name="no_share_target">共有できるアプリがありません。</string>
+</resources>

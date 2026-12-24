@@ -26,6 +26,7 @@ iPhone 版：[fuben-camera-ios](https://github.com/kamemamo/fuben-camera-ios)
 - **ティント**：緑〜マゼンタのずれを −150〜+150 で決めます。マイナスで緑、プラスでマゼンタに寄ります。
 - **グレーと比べる**：「色」を選んで白かグレーの物をタップすると、写った色と、同じ明るさのグレーが並びます。2 つの境目が見えなくなるまでダイヤルを回して合わせます。青〜黄と緑〜マゼンタの、どちらにどれだけ寄っているかも出ます。「合わせる」を押すと、色温度とティントをまとめて決めます。
 - **ピント**：左のダイヤルで大まかに、右のダイヤルで細かく、手動で合わせます。「ピント」を選んでタップすると、そこに一度だけ合わせて固定します。
+- **像を見て合わせる**：「設定」で、レンジファインダーのような二重像か、昔の一眼レフのような上下の像（スプリット）を選べます。合わせたい所をタップすると、合う位置を一度だけ測り、いまのずれを像で出します。像がそろうまでダイヤルを回すと、枠が緑になり、1 回だけ震えて知らせます。自分や相手が動いたら、もう一度タップします。
 
 ### 操作と表示
 - **左右の円弧のダイヤル**：画面の下の角にある円弧を、親指でなぞって値を変えます。「露出」「色」「ピント」を切り替えると、左右で動かす項目が変わります（露出は左が SS、右が ISO。色は左がティント、右が色温度）。
@@ -33,7 +34,8 @@ iPhone 版：[fuben-camera-ios](https://github.com/kamemamo/fuben-camera-ios)
 - 縦向きと横向きの両方の画面
 - 音量ボタンでもシャッターを切れます。
 - 背面と前面のカメラの切り替え（背面に使えるレンズが 2 つ以上ある端末では、レンズの切り替えも出ます）
-- 最後に撮った写真を小さく出します。押すと写真のアプリで開きます。
+- **撮った写真を見る**：左下の小さな写真を押すと、最後に撮った写真を画面いっぱいに出します。指で広げるか 2 回タップすると拡大し、ピントを確かめられます。「一覧」で前の写真を選んで見られ、「共有」でほかの人やアプリに渡せます（RAW+JPEG では 2 つとも渡します）。
+- 日本語と英語の画面（端末の言語に合わせます。日本語のほかは英語になります）
 
 ### 保存
 - 保存形式：**JPEG・RAW（DNG）・RAW+JPEG**。写真は `DCIM/ProCam` に保存します。
@@ -70,7 +72,10 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 | `app/src/main/java/com/mamoru/procam/CameraController.kt` | Camera2 でのカメラ制御、手動の値の固定、露出計・ヒストグラム・ピーキング、色の測定と WB の合わせ、タップでのピント、撮影と保存 |
 | `app/src/main/java/com/mamoru/procam/MainActivity.kt` | 画面（Jetpack Compose） |
 | `app/src/main/java/com/mamoru/procam/ArcDial.kt` | 円弧のダイヤル |
+| `app/src/main/java/com/mamoru/procam/FocusAid.kt` | ピントの二重像とスプリット |
+| `app/src/main/java/com/mamoru/procam/PhotoViewer.kt` | 撮った写真の表示、一覧、共有 |
 | `app/src/main/java/com/mamoru/procam/GrayComparison.kt` | 写った色とグレーを比べるパネル |
 | `app/src/main/java/com/mamoru/procam/Level.kt` | 水準器 |
 | `app/src/main/java/com/mamoru/procam/ExposureScale.kt` | ISO・シャッタースピードの段階と、露出値の計算 |
+| `app/src/main/res/values-ja/strings.xml`、`values/strings.xml` | 画面に出す文（日本語、英語） |
 | `app/src/main/res/drawable/ic_launcher_*.xml` | アイコン（ベクター） |

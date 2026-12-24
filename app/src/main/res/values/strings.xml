@@ -1,3 +1,116 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 日本語のほかの端末に出す文（英語）。日本語は values-ja/strings.xml -->
 <resources>
-    <string name="app_name">不便なカメラ</string>
+    <string name="app_name">Fuben Camera</string>
+
+    <string name="front">Front</string>
+    <string name="average">Average</string>
+    <string name="center_weighted">Center-weighted</string>
+    <string name="center_weighted_short">Center</string>
+    <string name="spot">Spot</string>
+    <string name="too_dark">Too dark</string>
+    <string name="at_least">≥%1$s</string>
+    <string name="blown_out">Blown out</string>
+    <string name="crushed">Crushed</string>
+    <string name="zone">Zone %1$s</string>
+
+    <string name="camera_operation_failed">A camera operation failed (%1$s).</string>
+    <string name="error_code">error %1$s</string>
+    <string name="no_camera">No usable camera was found.</string>
+    <string name="camera_open_failed">Couldn\'t open the camera (error %1$d).</string>
+    <string name="camera_setup_failed">Couldn\'t set up the camera (%1$s).</string>
+    <string name="stream_combination">stream combination</string>
+    <string name="raw_only">This camera can\'t shoot RAW and JPEG together, so it will shoot RAW only.</string>
+    <string name="raw_to_jpeg">RAW didn\'t work on this camera, so it will shoot JPEG.</string>
+    <string name="raw_unsupported">This camera doesn\'t support RAW.</string>
+    <string name="color_not_ready">Still measuring color. Wait a moment, then try again.</string>
+    <string name="tap_focus_unsupported">This camera can\'t focus on a tapped spot.</string>
+    <string name="focus_not_found">Couldn\'t focus fully. Focus is locked at the current position.</string>
+    <string name="focus_not_measured">Couldn\'t measure focus there. Tap again.</string>
+    <string name="focus_measuring">Still measuring focus. Press again.</string>
+    <string name="color_unreadable">Couldn\'t read the color.</string>
+    <string name="color_too_bright">Too bright to measure color. Lower the exposure until the white isn\'t blown out.</string>
+    <string name="color_too_dark">Too dark to measure color. Tap a brighter white area.</string>
+    <string name="white_matched">Set the circled spot to white (%1$dK, tint %2$s)</string>
+    <string name="white_not_matched">Couldn\'t match it fully. Try something white or gray.</string>
+    <string name="capture_failed">Couldn\'t take the photo.</string>
+    <string name="jpeg_save_failed">Couldn\'t save the JPEG.</string>
+    <string name="raw_save_failed">Couldn\'t save the RAW (DNG).</string>
+
+    <string name="tint">Tint</string>
+    <string name="focus">Focus</string>
+    <string name="exposure">Exposure</string>
+    <string name="exposure_short">Exp.</string>
+    <string name="color">Color</string>
+    <string name="coarse">Coarse</string>
+    <string name="fine">Fine</string>
+    <string name="focus_coarse">Focus, coarse</string>
+    <string name="focus_fine">Focus, fine</string>
+    <string name="unsupported">N/A</string>
+    <string name="fixed">Fixed</string>
+    <string name="color_hint">Tap something white or gray, then turn the dials until the two colors match.</string>
+    <string name="focus_hint">Tap the preview to focus on that spot.</string>
+    <string name="double_image_hint">Tap your subject, then turn the dials until the double image becomes one.</string>
+    <string name="split_hint">Tap your subject, then turn the dials until the two halves line up.</string>
+    <string name="exposure_unavailable">This camera doesn\'t support manual ISO and shutter speed. Exposure is set automatically.</string>
+    <string name="color_unavailable">This camera doesn\'t support manual color. Color is set automatically.</string>
+    <string name="focus_fixed">This camera has fixed focus, so it can\'t be adjusted.</string>
+    <string name="focus_unavailable">This camera doesn\'t support manual focus. It focuses automatically.</string>
+
+    <string name="permission_needed">Camera access is needed</string>
+    <string name="open_settings">Open Settings</string>
+    <string name="settings">Settings</string>
+    <string name="grid">Grid</string>
+    <string name="level">Level</string>
+    <string name="histogram">Histogram</string>
+    <string name="peaking">Focus peaking</string>
+    <string name="focus_aid_item">Focus: %1$s</string>
+    <string name="aid_none">Tap to focus</string>
+    <string name="aid_double_image">Double image</string>
+    <string name="aid_split">Split image</string>
+    <string name="metering_item">Metering: %1$s</string>
+    <string name="item_on">%1$s, on</string>
+    <string name="item_off">%1$s, off</string>
+    <string name="tap_subject">Tap your subject</string>
+    <string name="shutter">Shutter</string>
+    <string name="to_front">Front</string>
+    <string name="to_back">Back</string>
+    <string name="aperture">F-stop (fixed)</string>
+    <string name="set_ev">Set EV</string>
+    <string name="scene_ev">Scene EV</string>
+    <string name="measuring">Measuring</string>
+    <string name="correct">Correct</string>
+    <string name="bright">Bright</string>
+    <string name="dark">Dark</string>
+
+    <string name="compare_too_bright">Too bright\nto compare</string>
+    <string name="compare_too_dark">Too dark\nto compare</string>
+    <string name="blue">Blue</string>
+    <string name="yellow">Yellow</string>
+    <string name="green">Green</string>
+    <string name="magenta">Magenta</string>
+    <string name="match">Match</string>
+    <string name="match_description">Make the circled spot white</string>
+    <string name="captured_color">Captured</string>
+    <string name="gray">Gray</string>
+    <string name="comparison">Captured color compared with gray</string>
+    <string name="comparison_result">Captured color compared with gray: %1$s</string>
+    <string name="no_cast">no color cast</string>
+    <string name="list_separator">", "</string>
+    <string name="leans_yellow">leans yellow</string>
+    <string name="leans_blue">leans blue</string>
+    <string name="leans_magenta">leans magenta</string>
+    <string name="leans_green">leans green</string>
+
+    <string name="open_gallery">Open your photos app</string>
+    <string name="no_gallery">No app can open photos.</string>
+    <string name="view_last_photo">View last photo</string>
+    <string name="photo">Captured photo</string>
+    <string name="loading_photo">Loading photo</string>
+    <string name="photo_unavailable">Can\'t show this photo.\nCheck it in your photos app.</string>
+    <string name="close">Close</string>
+    <string name="all_photos">All Photos</string>
+    <string name="share">Share</string>
+    <string name="no_picker">Couldn\'t open the photo picker.</string>
+    <string name="no_share_target">No app can share photos.</string>
 </resources>

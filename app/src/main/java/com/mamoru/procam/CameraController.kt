@@ -3,6 +3,7 @@ package com.mamoru.procam
 import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
+import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
@@ -36,6 +37,7 @@ import android.util.Log
 import android.util.Size
 import android.view.OrientationEventListener
 import android.view.Surface
+import androidx.annotation.StringRes
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -97,15 +99,20 @@ data class Capabilities(
     val aperture: Float = 0f,
 ) {
     val manualFocus: Boolean get() = manualSensor && minFocusDiopters > 0f
+
+    /** ディオプターを、いちばん近い所を 0、無限遠を 1 としたレンズの位置に直す */
+    fun focusPosition(diopters: Float): Float =
+        if (minFocusDiopters > 0f) (1 - diopters / minFocusDiopters).coerceIn(0f, 1f) else 1f
+
     val isoStops: List<Int> get() = ExposureScale.isoStops(isoRange.first, isoRange.last)
     val shutterStops: List<Double> get() = ExposureScale.shutterStops(minShutter, maxShutter)
 }
 
 /** 測り方 */
-enum class MeterMode(val title: String) {
-    AVERAGE("平均"),
-    CENTER_WEIGHTED("中央重点"),
-    SPOT("スポット"),
+enum class MeterMode(@StringRes val title: Int, @StringRes val shortTitle: Int = title) {
+    AVERAGE(R.string.average),
+    CENTER_WEIGHTED(R.string.center_weighted, R.string.center_weighted_short),
+    SPOT(R.string.spot),
 }
 
 /** 自前の測光の結果。18% グレー（ゾーン V）に写る明るさを 0 として、何段明るいか */
@@ -116,23 +123,21 @@ data class MeterReading(
     /** 暗すぎて測れない */
     val crushed: Boolean = false,
 ) {
-    val offsetText: String
-        get() {
-            if (crushed) return "暗すぎ"
-            val text = if (abs(offset) < 0.05f) "±0.0" else "%+.1f".format(offset)
-            return if (clipped) "${text}以上" else text
-        }
+    fun offsetText(res: Resources): String {
+        if (crushed) return res.getString(R.string.too_dark)
+        val text = if (abs(offset) < 0.05f) "±0.0" else "%+.1f".format(offset)
+        return if (clipped) res.getString(R.string.at_least, text) else text
+    }
 
     /** ゾーンシステムのゾーン（0〜X）。ゾーン V が 18% グレー */
-    val zoneText: String
-        get() = when {
-            clipped -> "白飛び"
-            crushed -> "黒つぶれ"
-            else -> {
-                val numerals = listOf("0", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X")
-                "ゾーン " + numerals[(5 + offset).roundToInt().coerceIn(0, 10)]
-            }
+    fun zoneText(res: Resources): String = when {
+        clipped -> res.getString(R.string.blown_out)
+        crushed -> res.getString(R.string.crushed)
+        else -> {
+            val numerals = listOf("0", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X")
+            res.getString(R.string.zone, numerals[(5 + offset).roundToInt().coerceIn(0, 10)])
         }
+    }
 }
 
 /** プレビューの上の位置（左上が 0、右下が 1） */
@@ -198,6 +203,15 @@ data class CameraUiState(
     val tapMarker: TapMarker? = null,
     /** タップした所にピントを合わせている途中 */
     val focusing: Boolean = false,
+    /** ピントの合わせ方（タップで合わせるか、像のずれを見て自分で合わせるか） */
+    val focusAid: FocusAid = FocusAid.NONE,
+    /** 像のずれを見て合わせる所。最初は真ん中 */
+    val focusAidPoint: PreviewPoint = PreviewPoint(0.5f, 0.5f),
+    /** focusAidPoint にピントが合うレンズの位置（focusPosition と同じ表し方）。まだ測っていなければ null */
+    val focusTarget: Float? = null,
+    val measuringFocus: Boolean = false,
+    /** レンズが focusTarget に合っているか */
+    val focusAligned: Boolean = false,
     val format: CaptureFormat = CaptureFormat.JPEG,
     val capturing: Boolean = false,
     val message: String? = null,
@@ -218,10 +232,40 @@ data class CameraUiState(
     val lastPhoto: Photo? = null,
     /** 撮った回数（増えたときに画面を一瞬暗くする） */
     val shutterCount: Int = 0,
-)
+    /** 撮ってから lastPhoto になるまでの途中の写真の数 */
+    val savesInFlight: Int = 0,
+) {
+    /** レンズの位置（いちばん近い所が 0、無限遠が 1）。手動で動かせないか、まだ決めていなければ null */
+    val focusPosition: Float?
+        get() = if (capabilities.manualFocus) manual.focus?.let(capabilities::focusPosition) else null
 
-/** 撮った写真の場所と、小さな画像 */
-class Photo(val uri: Uri, val mime: String, val thumbnail: Bitmap?)
+    /** 像がそろったかを、いまのレンズの位置で決め直す */
+    fun withFocusAligned(): CameraUiState {
+        val position = focusPosition
+        val aligned = position != null && focusTarget != null &&
+            FocusAidGeometry.isAligned(position, focusTarget, wasAligned = focusAligned)
+        return if (aligned == focusAligned) this else copy(focusAligned = aligned)
+    }
+
+    /** 測った位置を捨てて、枠を真ん中に戻す */
+    fun withoutFocusTarget(): CameraUiState = copy(
+        focusAidPoint = PreviewPoint(0.5f, 0.5f), focusTarget = null, measuringFocus = false, focusAligned = false,
+    )
+}
+
+/** 保存したファイルの場所と形式 */
+data class PhotoFile(val uri: Uri, val mime: String)
+
+/** 撮った写真（RAW+JPEG ではファイルが 2 つ）と、小さな画像 */
+class Photo(val files: List<PhotoFile>, val thumbnail: Bitmap?) {
+    /** 画面に出すほう。RAW+JPEG では、撮ったときの見た目に近い JPEG */
+    val preview: PhotoFile get() = preview(files)
+
+    companion object {
+        const val RAW_MIME = "image/x-adobe-dng"
+        fun preview(files: List<PhotoFile>) = files.firstOrNull { it.mime != RAW_MIME } ?: files.first()
+    }
+}
 
 /** 赤・緑・青のヒストグラム（64 区間、いちばん高い山を 1 とする） */
 class Histogram(val red: FloatArray, val green: FloatArray, val blue: FloatArray)
@@ -286,6 +330,8 @@ class CameraController(private val context: Context) {
     private var pendingName = ""
     /** 撮影中のファイルのうち、まだ保存していない数 */
     private var pendingFiles = 0
+    /** 撮影中の写真の、もう保存したファイル */
+    private var savedFiles = emptyList<PhotoFile>()
     private var lastMeterTime = 0L
 
     private val prefs = context.getSharedPreferences("procam", Context.MODE_PRIVATE)
@@ -295,8 +341,11 @@ class CameraController(private val context: Context) {
     private var previewGeneration = 0
     /** タップでピントを合わせているあいだの範囲 */
     private var focusRegion: MeteringRectangle? = null
-    private var focusTriggered = false
+    /** ピント合わせを頼んだコマの番号。これより前のコマの「合った」は、前のピント合わせのもの */
+    private var focusTriggerFrame: Long? = null
     private var focusDeadline = 0L
+    /** ピントを合わせるたびに増やす。やり直したあとに届いた古い知らせを捨てるため */
+    private var focusGeneration = 0
 
     /**
      * カメラへの操作は、端末の都合（ほかのアプリに取られた、組み合わせを断られたなど）で例外になることがある。
@@ -320,16 +369,20 @@ class CameraController(private val context: Context) {
 
     private fun onCameraException(e: Exception) {
         Log.e(TAG, "カメラの操作に失敗（$plan）", e)
-        val reason = if (e is CameraAccessException) "エラー ${e.reason}" else e.javaClass.simpleName
-        if (starting) planFailed(reason) else message("カメラの操作に失敗しました（$reason）")
+        val reason = if (e is CameraAccessException) errorCode(e.reason) else e.javaClass.simpleName
+        if (starting) planFailed(reason) else message(R.string.camera_operation_failed, reason)
     }
+
+    private fun errorCode(code: Int) = context.getString(R.string.error_code, code.toString())
 
     init {
         val saved = prefs.getString("meterMode", null)
         val mode = MeterMode.entries.firstOrNull { it.name == saved } ?: MeterMode.CENTER_WEIGHTED
         val format = CaptureFormat.entries.firstOrNull { it.name == prefs.getString("format", null) } ?: CaptureFormat.JPEG
+        val aid = FocusAid.entries.firstOrNull { it.name == prefs.getString("focusAid", null) } ?: FocusAid.NONE
         _state.update {
             it.copy(
+                focusAid = aid,
                 meterMode = mode,
                 format = format,
                 showGrid = prefs.getBoolean("showGrid", false),
@@ -352,8 +405,11 @@ class CameraController(private val context: Context) {
     fun setDisplayRotation(rotation: Int) {
         if (displayRotation == rotation) return
         displayRotation = rotation
-        // 測っている所が変わるので、白に合わせている途中ならやめる
-        handler.post { whiteMatch = null }
+        // 測っている所が変わるので、白に合わせている途中ならやめ、ピントは測り直してもらう
+        handler.post {
+            whiteMatch = null
+            resetFocusAid()
+        }
     }
 
     private var deviceRotation = 0
@@ -409,7 +465,7 @@ class CameraController(private val context: Context) {
             ?: lenses.firstOrNull { !it.front }?.id
             ?: lenses.firstOrNull()?.id
         if (id == null) {
-            message("使えるカメラが見つかりませんでした。")
+            message(R.string.no_camera)
             return
         }
         val chars = manager.getCameraCharacteristics(id)
@@ -422,11 +478,11 @@ class CameraController(private val context: Context) {
             baseGains = null
             colorTransform = null
             lastResult = null
-            focusRegion = null
         }
         _state.update { s ->
             val m = s.manual
-            s.copy(
+            // レンズが変わると、測ったピントの位置は使えない
+            (if (switched) s.withoutFocusTarget() else s).copy(
                 lenses = lenses,
                 lensId = id,
                 capabilities = caps,
@@ -494,10 +550,10 @@ class CameraController(private val context: Context) {
                 // 頼んだ組み合わせのせいで、カメラごと止まることがある
                 val broken = error == ERROR_CAMERA_DEVICE || error == ERROR_CAMERA_SERVICE
                 if (starting && broken) {
-                    planFailed("エラー $error")
+                    planFailed(errorCode(error))
                 } else {
                     close()
-                    message("カメラを開けませんでした（エラー $error）")
+                    message(R.string.camera_open_failed, error)
                 }
             }
         })
@@ -521,7 +577,7 @@ class CameraController(private val context: Context) {
         if (StreamPlan.candidates(_state.value.format, _state.value.capabilities.raw).all { (id to it) in rejectedPlans }) {
             // 次に開くときは、また最初から試す
             rejectedPlans.removeAll { it.first == id }
-            message("カメラの準備に失敗しました（$reason）")
+            message(R.string.camera_setup_failed, reason)
             return
         }
         // カメラが止まったあとは、立ち直るまで少し待つ
@@ -537,8 +593,7 @@ class CameraController(private val context: Context) {
         prefs.edit().putString("format", next.name).apply()
         _state.update { it.copy(format = next) }
         message(
-            if (plan.raw) "このカメラは RAW と JPEG を同時に撮れないので、RAW だけにします。"
-            else "このカメラでは RAW を使えなかったので、JPEG にします。",
+            if (plan.raw) R.string.raw_only else R.string.raw_to_jpeg,
         )
     }
 
@@ -567,7 +622,7 @@ class CameraController(private val context: Context) {
                 }
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
-                    if (device === camera && plan == next) planFailed("組み合わせ")
+                    if (device === camera && plan == next) planFailed(context.getString(R.string.stream_combination))
                 }
             },
         )
@@ -576,6 +631,7 @@ class CameraController(private val context: Context) {
 
     private fun close() {
         whiteMatch = null
+        cancelFocus()
         openGeneration++
         plan = null
         starting = false
@@ -588,8 +644,7 @@ class CameraController(private val context: Context) {
         pendingRawResult = null
         previewSurface?.release(); previewSurface = null
         // 撮っている途中で閉じたら、その写真はもう届かない。次に撮れるように戻す
-        pendingFiles = 0
-        _state.update { if (it.capturing) it.copy(capturing = false) else it }
+        finishCapture()
     }
 
     /** アプリから開けるカメラを並べる。背面はメインのカメラを 1× とした倍率で呼ぶ */
@@ -610,7 +665,7 @@ class CameraController(private val context: Context) {
         return infos.map { info ->
             val ratio = if (main > 0) info.equivalent / main else 1f
             val label = when {
-                info.front -> "前面"
+                info.front -> context.getString(R.string.front)
                 abs(ratio - ratio.roundToInt()) < 0.05f -> "${ratio.roundToInt()}×"
                 else -> "%.1f×".format(ratio)
             }
@@ -681,13 +736,19 @@ class CameraController(private val context: Context) {
         _state.update { it.copy(showPeaking = show, peaking = null) }
     }
 
+    fun setFocusAid(aid: FocusAid) {
+        prefs.edit().putString("focusAid", aid.name).apply()
+        _state.update { it.copy(focusAid = aid) }
+        handler.post { resetFocusAid() }
+    }
+
     fun setFormat(requested: CaptureFormat) = handler.post {
         // 撮っている途中で組み合わせを変えると、写真が届かなくなる
         if (pendingFiles > 0) return@post
         val id = cameraId
         fun rejected(plan: StreamPlan) = id != null && (id to plan) in rejectedPlans
         if (requested.raw && (!_state.value.capabilities.raw || rejected(StreamPlan.RAW))) {
-            message("このカメラは RAW に対応していません。")
+            message(R.string.raw_unsupported)
             return@post
         }
         // RAW と JPEG を同時に撮れないとわかっていたら、飛ばして JPEG に戻る
@@ -699,7 +760,7 @@ class CameraController(private val context: Context) {
     }
 
     private fun updateManual(change: (ManualSettings) -> ManualSettings) {
-        _state.update { it.copy(manual = change(it.manual)) }
+        _state.update { it.copy(manual = change(it.manual)).withFocusAligned() }
         handler.post { updatePreview() }
     }
 
@@ -847,59 +908,119 @@ class CameraController(private val context: Context) {
         val s = _state.value
         if (whiteMatch != null || !s.comparing || !s.capabilities.manualWhiteBalance) return@post
         if (baseGains == null || s.manual.kelvin == null) {
-            message("まだ色を測っています。少し待ってから押してください。")
+            message(R.string.color_not_ready)
             return@post
         }
         whiteMatch = WhiteMatch(s.colorPoint, s.manual.kelvin, s.manual.tint, previewGeneration)
     }
 
     /** タップした所に一度だけピントを合わせ、その位置で固定する */
-    fun focusAt(point: PreviewPoint) = handler.post {
-        val chars = characteristics ?: return@post
-        val s = session ?: return@post
-        val camera = device ?: return@post
+    fun focusAt(point: PreviewPoint) = handler.post { startFocus(point, measuring = false) }
+
+    /** タップした所にピントが合う位置を測り、そこからのずれを像で出す（レンズは元の位置に戻す） */
+    fun measureFocus(point: PreviewPoint) = handler.post { startFocus(point, measuring = true) }
+
+    private fun startFocus(point: PreviewPoint, measuring: Boolean) {
+        val chars = characteristics ?: return
+        val s = session ?: return
+        val camera = device ?: return
+        val caps = _state.value.capabilities
         val regions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
-        if (!_state.value.capabilities.manualFocus || regions < 1) {
-            message("このカメラは、タップでピントを合わせられません。")
-            return@post
+        if (!caps.manualFocus || regions < 1) {
+            message(R.string.tap_focus_unsupported)
+            return
         }
-        val active = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
+        val active = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
         val (ix, iy) = toImage(point)
         // 短い辺の 10% 四方
         val side = max(min(active.width(), active.height()) / 10, 8)
         val x = (ix * active.width() - side / 2).toInt().coerceIn(0, active.width() - side)
         val y = (iy * active.height() - side / 2).toInt().coerceIn(0, active.height() - side)
+        val restarting = focusRegion != null
         focusRegion = MeteringRectangle(x, y, side, side, MeteringRectangle.METERING_WEIGHT_MAX - 1)
-        focusTriggered = false
+        focusTriggerFrame = null
         focusDeadline = SystemClock.elapsedRealtime() + 3000
+        val generation = ++focusGeneration
+        val current = lastResult?.get(CaptureResult.LENS_FOCUS_DISTANCE)
         _state.update {
-            it.copy(focusing = true, tapMarker = TapMarker(point, SystemClock.elapsedRealtime()))
+            if (measuring) it.copy(
+                focusing = false, measuringFocus = true, focusAidPoint = point, focusTarget = null, focusAligned = false,
+                // 測ったあとに戻す位置
+                manual = if (it.manual.focus == null) it.manual.copy(focus = current ?: 0f) else it.manual,
+            ) else it.copy(
+                focusing = true, measuringFocus = false, tapMarker = TapMarker(point, SystemClock.elapsedRealtime()),
+            )
         }
         updatePreview()
-        val trigger = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-        previewSurface?.let(trigger::addTarget)
-        analysisTarget()?.let(trigger::addTarget)
-        applyManual(trigger)
-        trigger.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
-        s.capture(trigger.build(), null, handler)
-        focusTriggered = true
+
+        fun request(trigger: Int, callback: CameraCaptureSession.CaptureCallback?) {
+            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            previewSurface?.let(builder::addTarget)
+            analysisTarget()?.let(builder::addTarget)
+            applyManual(builder)
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, trigger)
+            s.capture(builder.build(), callback, handler)
+        }
+        // 前のピント合わせの途中なら、いったんやめさせてから頼み直す
+        if (restarting) request(CaptureRequest.CONTROL_AF_TRIGGER_CANCEL, null)
+        request(CaptureRequest.CONTROL_AF_TRIGGER_START, object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureStarted(
+                session: CameraCaptureSession, request: CaptureRequest, timestamp: Long, frameNumber: Long,
+            ) {
+                if (generation == focusGeneration) focusTriggerFrame = frameNumber
+            }
+        })
     }
 
-    /** ピントが合ったら（3 秒たっても合わなければそこで）、その位置で手動に固定する */
+    /**
+     * ピントが合ったら（3 秒たっても合わなければそこで）、その位置で手動に固定する。
+     * 測るだけのときは、合った位置を覚えて、レンズは元の位置に戻す
+     */
     private fun checkFocus(result: TotalCaptureResult) {
-        if (focusRegion == null || !focusTriggered) return
+        if (focusRegion == null) return
+        val timedOut = SystemClock.elapsedRealtime() >= focusDeadline
+        // 頼む前のコマに残っている「合った」を、いまの結果と取り違えない
+        val triggered = focusTriggerFrame?.let { result.frameNumber > it } == true
         val af = result.get(CaptureResult.CONTROL_AF_STATE)
-        val locked = af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
-        val done = locked || af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
-        if (!done && SystemClock.elapsedRealtime() < focusDeadline) return
-        focusRegion = null
-        focusTriggered = false
+        val locked = triggered && af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+        // 合ったと知らせてきても、レンズがまだ動いていることがある
+        val stopped = result.get(CaptureResult.LENS_STATE) != CaptureResult.LENS_STATE_MOVING
+        val done = stopped && (locked || triggered && af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED)
+        if (!done && !timedOut) return
+        cancelFocus(keepState = true)
         val distance = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+        val measuring = _state.value.measuringFocus
+        // 合いきっていない位置を正解にすると、ぼけた所で像がそろってしまう
+        val measured = distance != null && locked && stopped
         _state.update { s ->
-            s.copy(focusing = false, manual = if (distance != null) s.manual.copy(focus = distance) else s.manual)
+            if (measuring) s.copy(
+                measuringFocus = false,
+                focusTarget = if (distance != null && measured) s.capabilities.focusPosition(distance) else null,
+            ).withFocusAligned()
+            else s.copy(focusing = false, manual = if (distance != null) s.manual.copy(focus = distance) else s.manual)
         }
         updatePreview()
-        if (!locked) message("ピントが合いきりませんでした。いまの位置で固定しました。")
+        if (measuring) {
+            if (!measured) message(R.string.focus_not_measured)
+        } else if (!locked) message(R.string.focus_not_found)
+    }
+
+    /** ピント合わせの途中ならやめる */
+    private fun cancelFocus(keepState: Boolean = false) {
+        focusRegion = null
+        focusTriggerFrame = null
+        focusGeneration++
+        if (!keepState) _state.update {
+            if (it.focusing || it.measuringFocus) it.copy(focusing = false, measuringFocus = false) else it
+        }
+    }
+
+    /** 測った位置を捨てて、枠を真ん中に戻す */
+    private fun resetFocusAid() {
+        val measuring = _state.value.measuringFocus
+        if (measuring) cancelFocus()
+        _state.update { it.withoutFocusTarget() }
+        if (measuring) updatePreview()
     }
 
     /** プレビューの位置を、解析用の映像（センサーの向きのまま）の位置に直す */
@@ -957,18 +1078,18 @@ class CameraController(private val context: Context) {
         val ready = match.readyTime ?: return
         if (image.timestamp < ready + WHITE_MATCH_SETTLE_NS) return
 
-        fun finish(text: String) {
+        fun finish(@StringRes text: Int, vararg args: Any) {
             whiteMatch = null
-            message(text)
+            message(text, *args)
         }
         val (ix, iy) = toImage(match.point)
         val sample = sample(image, ix, iy, 0.03f)
         val base = baseGains
         val kelvin = m.kelvin
-        if (sample == null || base == null || kelvin == null) return finish("色を読み取れませんでした。")
+        if (sample == null || base == null || kelvin == null) return finish(R.string.color_unreadable)
         val color = sample.color
-        if (color.tooBright) return finish("明るすぎて色を測れません。白い所が飛ばない明るさにしてください。")
-        if (color.tooDark) return finish("暗すぎて色を測れません。もっと明るい白い所をタップしてください。")
+        if (color.tooBright) return finish(R.string.color_too_bright)
+        if (color.tooDark) return finish(R.string.color_too_dark)
         val r = color.linearRed
         val g = color.linearGreen
         val b = color.linearBlue
@@ -986,9 +1107,9 @@ class CameraController(private val context: Context) {
         // 回数の上限まで来たか、もう値が動かない
         val last = match.step == WHITE_MATCH_STEPS || (k == kelvin && tint == m.tint)
         if (cast < ColorSample.TOLERANCE * 0.6 || (last && cast < ColorSample.TOLERANCE)) {
-            return finish("丸の所を白にしました（${kelvin}K・ティント ${tintText(m.tint)}）")
+            return finish(R.string.white_matched, kelvin, tintText(m.tint))
         }
-        if (last) return finish("合わせきれませんでした。白かグレーの物で試してください。")
+        if (last) return finish(R.string.white_not_matched)
 
         // 計算のあいだに自分で値を動かしていたら、そちらを残す（次の映像でやめる）
         _state.update { if (it.manual == m) it.copy(manual = m.copy(kelvin = k, tint = tint)) else it }
@@ -1182,6 +1303,11 @@ class CameraController(private val context: Context) {
         val s = session ?: return@post
         val camera = device ?: return@post
         if (pendingFiles > 0) return@post
+        if (_state.value.measuringFocus) {
+            // 測るあいだはレンズが動いているので、決めたピントで撮れない
+            message(R.string.focus_measuring)
+            return@post
+        }
         val format = _state.value.format
         val withRaw = format.raw && rawReader != null && plan?.raw == true
         // RAW だけを選んでいても、RAW を使えないカメラでは JPEG で撮る
@@ -1197,7 +1323,8 @@ class CameraController(private val context: Context) {
         pendingName = "ProCam_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         pendingRawResult = null
         pendingFiles = (if (withJpeg) 1 else 0) + (if (withRaw) 1 else 0)
-        _state.update { it.copy(capturing = true) }
+        savedFiles = emptyList()
+        _state.update { it.copy(capturing = true, savesInFlight = it.savesInFlight + 1) }
         s.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureStarted(
                 session: CameraCaptureSession, request: CaptureRequest, timestamp: Long, frameNumber: Long,
@@ -1220,10 +1347,9 @@ class CameraController(private val context: Context) {
                 session: CameraCaptureSession, request: CaptureRequest,
                 failure: android.hardware.camera2.CaptureFailure,
             ) {
-                pendingFiles = 0
                 pendingRawImage?.close(); pendingRawImage = null
-                _state.update { it.copy(capturing = false) }
-                message("撮影に失敗しました。")
+                finishCapture()
+                message(R.string.capture_failed)
             }
         }, handler)
     }
@@ -1242,7 +1368,7 @@ class CameraController(private val context: Context) {
         val bytes = ByteArray(buffer.remaining()).also(buffer::get)
         val saved = save("$pendingName.jpg", "image/jpeg") { it.write(bytes) }
         fileSaved()
-        if (!saved) message("JPEG を保存できませんでした。")
+        if (!saved) message(R.string.jpeg_save_failed)
     }
 
     private fun saveRawIfReady() {
@@ -1254,7 +1380,7 @@ class CameraController(private val context: Context) {
         val saved = try {
             DngCreator(chars, result).use { dng ->
                 dng.setOrientation(exifOrientation(jpegOrientation()))
-                save("$pendingName.dng", "image/x-adobe-dng") { dng.writeImage(it, image) }
+                save("$pendingName.dng", Photo.RAW_MIME) { dng.writeImage(it, image) }
             }
         } catch (e: IllegalArgumentException) {
             // DNG に要る情報を返さない端末がある
@@ -1264,13 +1390,21 @@ class CameraController(private val context: Context) {
             image.close()
         }
         fileSaved()
-        if (!saved) message("RAW（DNG）を保存できませんでした。")
+        if (!saved) message(R.string.raw_save_failed)
     }
 
     /** 撮ったファイルを 1 つ保存し終えた。全部そろったらシャッターを戻す */
     private fun fileSaved() {
-        pendingFiles = max(pendingFiles - 1, 0)
-        if (pendingFiles == 0) _state.update { it.copy(capturing = false) }
+        if (pendingFiles > 1) pendingFiles-- else finishCapture()
+    }
+
+    /** 撮影を終える。保存できたファイルがあれば、最後に撮った写真として画面に出す */
+    private fun finishCapture() {
+        pendingFiles = 0
+        if (!_state.value.capturing) return
+        _state.update { it.copy(capturing = false) }
+        showLastPhoto(savedFiles)
+        savedFiles = emptyList()
     }
 
     private fun exifOrientation(degrees: Int) = when (degrees) {
@@ -1296,7 +1430,7 @@ class CameraController(private val context: Context) {
             values.clear()
             values.put(MediaStore.Images.Media.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
-            showLastPhoto(uri, mime)
+            savedFiles += PhotoFile(uri, mime)
             true
         } catch (e: Exception) {
             resolver.delete(uri, null, null)
@@ -1304,25 +1438,28 @@ class CameraController(private val context: Context) {
         }
     }
 
-    /** 撮った写真を、小さな画像にして画面に出す */
-    private fun showLastPhoto(uri: Uri, mime: String) {
-        if (thumbnailExecutor.isShutdown) return
+    /** 撮った写真を、小さな画像にして画面に出す。保存できなかったときは、前の写真のままにする */
+    private fun showLastPhoto(files: List<PhotoFile>) {
+        if (files.isEmpty() || thumbnailExecutor.isShutdown) {
+            _state.update { it.copy(savesInFlight = it.savesInFlight - 1) }
+            return
+        }
         thumbnailExecutor.execute {
             val thumbnail = try {
-                context.contentResolver.loadThumbnail(uri, Size(192, 192), null)
+                val file = Photo.preview(files)
+                val image = context.contentResolver.loadThumbnail(file.uri, Size(192, 192), null)
+                if (file.mime == Photo.RAW_MIME) upright(image, context.contentResolver, file.uri) else image
             } catch (e: java.io.IOException) {
+                // RAW の画像を作れない端末がある
                 null
             }
-            _state.update {
-                // RAW の画像を作れない端末では、同時に撮った JPEG の画像を残す
-                if (thumbnail == null && it.lastPhoto?.thumbnail != null) it
-                else it.copy(lastPhoto = Photo(uri, mime, thumbnail))
-            }
+            _state.update { it.copy(lastPhoto = Photo(files, thumbnail), savesInFlight = it.savesInFlight - 1) }
         }
     }
 
-    private fun message(text: String) {
-        _state.update { it.copy(message = text, messageId = it.messageId + 1) }
+    private fun message(@StringRes text: Int, vararg args: Any) {
+        val message = context.getString(text, *args)
+        _state.update { it.copy(message = message, messageId = it.messageId + 1) }
     }
 }
 

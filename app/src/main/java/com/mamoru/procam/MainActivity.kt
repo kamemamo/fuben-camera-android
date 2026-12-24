@@ -6,13 +6,16 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.view.KeyEvent
 import android.view.Surface
 import android.view.TextureView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -61,6 +64,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -83,6 +87,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var controller: CameraController
     private var texture: SurfaceTexture? = null
     private var permitted by mutableStateOf(false)
+    /** 撮った写真を画面いっぱいに出しているか */
+    private var viewing by mutableStateOf(false)
 
     private val requestPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -93,14 +99,15 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         controller = CameraController(applicationContext)
-        permitted = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
+        permitted = hasPermission()
         if (!permitted) requestPermission.launch(Manifest.permission.CAMERA)
 
         setContent {
             CameraScreen(
                 controller = controller,
                 permitted = permitted,
+                viewing = viewing,
+                onViewingChange = { viewing = it },
                 onTextureReady = { surface ->
                     texture = surface
                     if (permitted) controller.start(surface)
@@ -109,8 +116,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun hasPermission() =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
     override fun onResume() {
         super.onResume()
+        // 端末の設定で許可して戻ってきたとき
+        permitted = hasPermission()
         if (permitted) texture?.let(controller::start)
     }
 
@@ -119,7 +131,7 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
-    /** 音量ボタンでもシャッターを切る（押したままにしても 1 枚だけ） */
+    /** 音量ボタンでもシャッターを切る（押したままにしても 1 枚だけ）。写真を見ているあいだは音量のまま */
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
         isShutterKey(keyCode) || super.onKeyDown(keyCode, event)
 
@@ -130,7 +142,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun isShutterKey(keyCode: Int) =
-        permitted && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
+        permitted && !viewing && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
 
     override fun onDestroy() {
         controller.release()
@@ -139,8 +151,17 @@ class MainActivity : ComponentActivity() {
 }
 
 /** マニュアルで操作する項目 */
-private enum class Control(val title: String) {
-    ISO("ISO"), SHUTTER("SS"), WB("WB"), TINT("ティント"), FOCUS("ピント");
+private enum class Control {
+    ISO, SHUTTER, WB, TINT, FOCUS;
+
+    val title: String
+        @Composable get() = when (this) {
+            ISO -> "ISO"
+            SHUTTER -> "SS"
+            WB -> "WB"
+            TINT -> stringResource(R.string.tint)
+            FOCUS -> stringResource(R.string.focus)
+        }
 
     fun isAvailable(caps: Capabilities): Boolean = when (this) {
         ISO, SHUTTER -> caps.manualSensor
@@ -152,24 +173,38 @@ private enum class Control(val title: String) {
 /**
  * 操作の組。左右の円弧に、1 組の項目を割り当てる。ピントは同じ値を、左で大まかに、右で細かく動かす
  *
- * @param hint 組を選んだときに一度だけ出す説明
+ * @param shortTitle 横向きの細い列に出す名前（英語の「Exposure」が収まらないので短くする）
  */
-private enum class ControlGroup(val title: String, val left: Control, val right: Control, val hint: String?) {
-    EXPOSURE("露出", Control.SHUTTER, Control.ISO, null),
-    COLOR("色", Control.TINT, Control.WB, "白かグレーの物をタップし、2 つの色がそろうまで回します"),
-    FOCUS("ピント", Control.FOCUS, Control.FOCUS, "プレビューをタップすると、そこにピントを合わせます");
+private enum class ControlGroup(
+    @StringRes val title: Int, @StringRes val shortTitle: Int, val left: Control, val right: Control,
+) {
+    EXPOSURE(R.string.exposure, R.string.exposure_short, Control.SHUTTER, Control.ISO),
+    COLOR(R.string.color, R.string.color, Control.TINT, Control.WB),
+    FOCUS(R.string.focus, R.string.focus, Control.FOCUS, Control.FOCUS);
 
     fun control(corner: Corner) = if (corner == Corner.LEFT) left else right
 
+    /** 組を選んだときに一度だけ出す説明 */
+    @StringRes
+    fun hint(aid: FocusAid): Int? = when (this) {
+        EXPOSURE -> null
+        COLOR -> R.string.color_hint
+        FOCUS -> when (aid) {
+            FocusAid.NONE -> R.string.focus_hint
+            FocusAid.DOUBLE_IMAGE -> R.string.double_image_hint
+            FocusAid.SPLIT -> R.string.split_hint
+        }
+    }
+
     /** この組を手動で動かせないカメラのとき、その理由（動かせるときと、カメラを開く前は null） */
-    fun unavailableReason(state: CameraUiState): String? {
+    @StringRes
+    fun unavailableReason(state: CameraUiState): Int? {
         val caps = state.capabilities
         if (state.lensId == null || left.isAvailable(caps)) return null
         return when (this) {
-            EXPOSURE -> "このカメラは、ISO とシャッタースピードの手動操作に対応していません。明るさは自動で決まります"
-            COLOR -> "このカメラは、色の手動操作に対応していません。色は自動で決まります"
-            FOCUS -> if (caps.fixedFocus) "このカメラは、ピントの位置が固定されていて動かせません"
-                else "このカメラは、ピントの手動操作に対応していません。自動で合います"
+            EXPOSURE -> R.string.exposure_unavailable
+            COLOR -> R.string.color_unavailable
+            FOCUS -> if (caps.fixedFocus) R.string.focus_fixed else R.string.focus_unavailable
         }
     }
 }
@@ -187,19 +222,23 @@ private val PANEL_MIN = 206.dp
 private fun CameraScreen(
     controller: CameraController,
     permitted: Boolean,
+    viewing: Boolean,
+    onViewingChange: (Boolean) -> Unit,
     onTextureReady: (SurfaceTexture) -> Unit,
 ) {
     val state by controller.state.collectAsState()
+    val context = LocalContext.current
     var group by remember { mutableStateOf(ControlGroup.EXPOSURE) }
     var toast by remember { mutableStateOf<String?>(null) }
     var toastId by remember { mutableIntStateOf(0) }
-    val showToast: (String) -> Unit = { text -> toast = text; toastId++ }
+    val showText: (String) -> Unit = { text -> toast = text; toastId++ }
+    val showToast: (Int) -> Unit = { showText(context.getString(it)) }
     // 画面の向き（Surface.ROTATION_*）
     val view = LocalView.current
     var rotation by remember { mutableIntStateOf(view.display?.rotation ?: Surface.ROTATION_0) }
 
     LaunchedEffect(rotation) { controller.setDisplayRotation(rotation) }
-    LaunchedEffect(state.messageId) { state.message?.let(showToast) }
+    LaunchedEffect(state.messageId) { state.message?.let(showText) }
     LaunchedEffect(toastId) {
         // 長い文は、読み終わるまで出しておく
         delay(if ((toast?.length ?: 0) > 32) 5000 else 2500)
@@ -242,9 +281,9 @@ private fun CameraScreen(
         }
 
         val picker = @Composable { modifier: Modifier ->
-            GroupPicker(group, modifier) {
+            GroupPicker(group, landscape, modifier) {
                 group = it
-                if (it.unavailableReason(state) == null) it.hint?.let(showToast)
+                if (it.unavailableReason(state) == null) it.hint(state.focusAid)?.let(showToast)
             }
         }
         if (landscape) {
@@ -305,10 +344,11 @@ private fun CameraScreen(
         val onUnavailable = { unavailable?.let(showToast) ?: Unit }
         GroupDial(group, Corner.LEFT, radius, state, controller, onUnavailable, Modifier.align(Alignment.BottomStart))
         GroupDial(group, Corner.RIGHT, radius, state, controller, onUnavailable, Modifier.align(Alignment.BottomEnd))
-        LastPhotoButton(state, if (radius < 125.dp) 34 else 38, showToast,
+        LastPhotoButton(state, if (radius < 125.dp) 34 else 38, { onViewingChange(true) }, showToast,
             Modifier.align(Alignment.BottomStart).padding(start = 10.dp, bottom = 10.dp))
         FlipButton(state, controller, if (radius < 125.dp) 37 else 42, Modifier.align(Alignment.BottomEnd).padding(end = 8.dp, bottom = 8.dp))
     }
+    if (viewing) PhotoViewer(state, toast, showToast) { onViewingChange(false) }
 }
 
 /** カメラの映像と、その上に重ねる表示 */
@@ -324,12 +364,19 @@ private fun Preview(
     toast: String?,
     onTextureReady: (SurfaceTexture) -> Unit,
 ) {
+    // 像のずれを見て合わせる枠は、ピントを選んでいるときだけ出す
+    val showsAid = group == ControlGroup.FOCUS && state.focusAid != FocusAid.NONE && state.capabilities.manualFocus
+    val target = state.focusTarget
+    val position = state.focusPosition
+    val focusImage = if (showsAid && target != null && position != null && !state.measuringFocus) {
+        FocusImage(state.focusAid, state.focusAidPoint, FocusAidGeometry.shift(position, target))
+    } else null
     Box(Modifier.fillMaxSize()) {
         if (permitted) {
             AndroidView(
                 factory = { ctx ->
-                    TextureView(ctx).apply {
-                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    CameraPreviewLayout(ctx).apply {
+                        texture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                             override fun onSurfaceTextureAvailable(s: SurfaceTexture, w: Int, h: Int) =
                                 onTextureReady(s)
                             override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) {}
@@ -337,32 +384,37 @@ private fun Preview(
                             // 映像が届くたびに向きを確かめる。横向きのまま左右を入れ替えたときは大きさが変わらず、
                             // 画面が変わった知らせ（DisplayListener）では、まだ前の向きが返ることがある
                             override fun onSurfaceTextureUpdated(s: SurfaceTexture) {
-                                display?.let { onRotationChange(it.rotation) }
+                                texture.display?.let { onRotationChange(it.rotation) }
                             }
                         }
-                        addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> rotatePreview(tag as? Int) }
+                        texture.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                            texture.rotatePreview(texture.tag as? Int)
+                        }
                     }
                 },
                 update = { view ->
-                    view.tag = rotation
-                    view.rotatePreview(rotation)
+                    view.texture.tag = rotation
+                    view.texture.rotatePreview(rotation)
+                    view.focusImage = focusImage
                 },
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
-            Text("カメラの使用を許可してください", color = Color.White, modifier = Modifier.align(Alignment.Center))
+            PermissionNeeded(Modifier.align(Alignment.Center))
         }
 
-        state.peaking?.let {
-            Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+        Box(Modifier.fillMaxSize().outsideFocusFrame(state.focusAid, state.focusAidPoint, hidden = focusImage != null)) {
+            state.peaking?.let {
+                Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+            }
+            if (state.showGrid) Grid(Modifier.fillMaxSize())
+            if (state.showLevel) LevelOverlay(rotation * 90, Modifier.fillMaxSize())
         }
-        if (state.showGrid) Grid(Modifier.fillMaxSize())
-        if (state.showLevel) LevelOverlay(rotation * 90, Modifier.fillMaxSize())
 
-        // タップ：色ならグレーと比べる所を決め、ピントならピントを合わせ、露出なら明るさを測る
-        Box(
-            Modifier.fillMaxSize().pointerInput(group, permitted) {
-                if (!permitted) return@pointerInput
+        // タップ：色ならグレーと比べる所を決め、ピントならピントを合わせ（像を見て合わせるときは、合う位置を測り）、
+        // 露出なら明るさを測る
+        if (permitted) Box(
+            Modifier.fillMaxSize().pointerInput(group, showsAid) {
                 detectTapGestures { offset ->
                     val point = PreviewPoint(
                         (offset.x / size.width).coerceIn(0f, 1f),
@@ -370,13 +422,18 @@ private fun Preview(
                     )
                     when (group) {
                         ControlGroup.COLOR -> controller.setColorPoint(point)
-                        ControlGroup.FOCUS -> controller.focusAt(point)
+                        ControlGroup.FOCUS -> if (showsAid) {
+                            controller.measureFocus(FocusAidGeometry.clampedPoint(
+                                offset.x, offset.y, size.width.toFloat(), size.height.toFloat(),
+                            ))
+                        } else controller.focusAt(point)
                         ControlGroup.EXPOSURE -> controller.setMeterPoint(point)
                     }
                 }
             },
         )
-        PreviewMarks(state, controller, comparing)
+        PreviewMarks(state, controller, comparing, showsAid)
+        if (showsAid) FocusAidFrame(state)
 
         state.histogram?.let { histogram ->
             HistogramView(histogram, Modifier.align(Alignment.TopStart).padding(10.dp))
@@ -399,14 +456,32 @@ private fun Preview(
         }
         if (blink) Box(Modifier.fillMaxSize().background(Color.Black))
 
-        if (toast != null) {
-            Text(
-                toast, color = Color.White, fontSize = 13.sp, lineHeight = 18.sp, textAlign = TextAlign.Center,
-                modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp, start = 20.dp, end = 20.dp)
-                    .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(18.dp))
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
+        if (toast != null) ToastText(toast, Modifier.align(Alignment.TopCenter).padding(top = 12.dp))
+    }
+}
+
+/** 少しのあいだ出す知らせ */
+@Composable
+fun ToastText(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text, color = Color.White, fontSize = 13.sp, lineHeight = 18.sp, textAlign = TextAlign.Center,
+        modifier = modifier.padding(horizontal = 20.dp)
+            .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(18.dp))
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+    )
+}
+
+/** カメラの使用が許可されていないとき */
+@Composable
+private fun PermissionNeeded(modifier: Modifier) {
+    val context = LocalContext.current
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Text(stringResource(R.string.permission_needed), color = Color.White)
+        PillButton(stringResource(R.string.open_settings), {
+            context.startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)),
             )
-        }
+        }, highlighted = true, fontSize = 14.sp)
     }
 }
 
@@ -443,12 +518,12 @@ private fun Grid(modifier: Modifier) {
 
 /** 円弧に割り当てる組の切り替え */
 @Composable
-private fun GroupPicker(group: ControlGroup, modifier: Modifier, onSelect: (ControlGroup) -> Unit) {
+private fun GroupPicker(group: ControlGroup, short: Boolean, modifier: Modifier, onSelect: (ControlGroup) -> Unit) {
     Row(modifier) {
         for (item in ControlGroup.entries) {
             val chosen = item == group
             Text(
-                item.title,
+                stringResource(if (short) item.shortTitle else item.title),
                 color = if (chosen) Color.Yellow else Color.White.copy(alpha = 0.75f),
                 fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center,
                 maxLines = 1, softWrap = false,
@@ -469,16 +544,20 @@ private fun ValueLabel(group: ControlGroup, corner: Corner, state: CameraUiState
     val alpha = if (available) 1f else 0.35f
     val title = when {
         control != Control.FOCUS -> control.title
-        corner == Corner.LEFT -> "大まか"
-        else -> "細かく"
+        corner == Corner.LEFT -> stringResource(R.string.coarse)
+        else -> stringResource(R.string.fine)
     }
     // 読み上げは円弧のほうに任せる
     Row(modifier.clearAndSetSemantics {}, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
         Text(title, Modifier.alignByBaseline(), color = Color.White.copy(alpha = 0.7f * alpha), fontSize = 12.sp,
             lineHeight = 22.sp, fontWeight = FontWeight.SemiBold)
         Text(valueText(control, state), Modifier.alignByBaseline(), color = Color.White.copy(alpha = alpha),
-            // 「非対応」は数字より幅を取るので、真ん中の露出の数字に重ならないように小さくする
-            fontSize = if (available) 19.sp else 14.sp, lineHeight = 22.sp, fontWeight = FontWeight.Bold)
+            // 「非対応」と距離（1.86m など）は幅を取るので、真ん中の露出の数字にぶつからないように小さくする
+            fontSize = when {
+                !available -> 14.sp
+                control == Control.FOCUS -> 17.sp
+                else -> 19.sp
+            }, lineHeight = 22.sp, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -514,46 +593,56 @@ private fun FormatButton(state: CameraUiState, controller: CameraController, fon
 private fun SettingsMenu(state: CameraUiState, controller: CameraController) {
     var open by remember { mutableStateOf(false) }
     Box {
-        PillButton("設定", { open = true })
+        PillButton(stringResource(R.string.settings), { open = true })
         DropdownMenu(open, { open = false }, Modifier.background(Color(0xFF2C2C2E))) {
             @Composable
-            fun item(title: String, checked: Boolean, onClick: () -> Unit) = DropdownMenuItem(
-                text = { Text((if (checked) "✓ " else "　 ") + title, color = Color.White, fontSize = 15.sp) },
-                onClick = onClick,
-                modifier = Modifier.semantics { contentDescription = "$title ${if (checked) "オン" else "オフ"}" },
-            )
-            item("グリッド", state.showGrid) { controller.setShowGrid(!state.showGrid) }
-            item("水準器", state.showLevel) { controller.setShowLevel(!state.showLevel) }
-            item("ヒストグラム", state.showHistogram) { controller.setShowHistogram(!state.showHistogram) }
-            item("ピーキング", state.showPeaking) { controller.setShowPeaking(!state.showPeaking) }
+            fun item(title: String, checked: Boolean, onClick: () -> Unit) {
+                val description = stringResource(if (checked) R.string.item_on else R.string.item_off, title)
+                DropdownMenuItem(
+                    text = { Text((if (checked) "✓ " else "　 ") + title, color = Color.White, fontSize = 15.sp) },
+                    onClick = onClick,
+                    modifier = Modifier.semantics { contentDescription = description },
+                )
+            }
+            item(stringResource(R.string.grid), state.showGrid) { controller.setShowGrid(!state.showGrid) }
+            item(stringResource(R.string.level), state.showLevel) { controller.setShowLevel(!state.showLevel) }
+            item(stringResource(R.string.histogram), state.showHistogram) { controller.setShowHistogram(!state.showHistogram) }
+            item(stringResource(R.string.peaking), state.showPeaking) { controller.setShowPeaking(!state.showPeaking) }
+            HorizontalDivider(color = Color.White.copy(alpha = 0.2f))
+            for (aid in FocusAid.entries) {
+                item(stringResource(R.string.focus_aid_item, stringResource(aid.title)), state.focusAid == aid) {
+                    if (state.focusAid != aid) controller.setFocusAid(aid)
+                    // 選んだらすぐ枠を見られるように閉じる
+                    open = false
+                }
+            }
             HorizontalDivider(color = Color.White.copy(alpha = 0.2f))
             for (mode in MeterMode.entries) {
-                item("測り方：${mode.title}", state.meterMode == mode) { controller.setMeterMode(mode) }
+                item(stringResource(R.string.metering_item, stringResource(mode.title)), state.meterMode == mode) { controller.setMeterMode(mode) }
             }
         }
     }
 }
 
-/** 最後に撮った写真。押すとほかのアプリで開く（まだ撮っていなければ写真のアプリを開く） */
+/** 最後に撮った写真。押すと画面いっぱいに出す（まだ撮っていなければ写真のアプリを開く） */
 @Composable
-private fun LastPhotoButton(state: CameraUiState, size: Int, onMessage: (String) -> Unit, modifier: Modifier = Modifier) {
+private fun LastPhotoButton(
+    state: CameraUiState, size: Int, onView: () -> Unit, onMessage: (Int) -> Unit, modifier: Modifier = Modifier,
+) {
     val context = LocalContext.current
     val photo = state.lastPhoto
+    val view = photo != null || state.savesInFlight > 0
+    val description = stringResource(if (view) R.string.view_last_photo else R.string.open_gallery)
     val button = modifier.size(size.dp).clip(RoundedCornerShape(6.dp)).background(Color.White.copy(alpha = 0.12f))
         .clickable {
-            val intent = if (photo != null) {
-                Intent(Intent.ACTION_VIEW).setDataAndType(photo.uri, photo.mime)
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } else {
-                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_GALLERY)
-            }
+            if (view) return@clickable onView()
             try {
-                context.startActivity(intent)
+                context.startActivity(Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_GALLERY))
             } catch (e: ActivityNotFoundException) {
-                onMessage("写真を開けるアプリがありません。")
+                onMessage(R.string.no_gallery)
             }
         }
-        .semantics { contentDescription = "写真のアプリを開く" }
+        .semantics { contentDescription = description }
     val thumbnail = photo?.thumbnail
     if (thumbnail != null) {
         Image(thumbnail.asImageBitmap(), null, button, contentScale = ContentScale.Crop)
@@ -564,11 +653,12 @@ private fun LastPhotoButton(state: CameraUiState, size: Int, onMessage: (String)
 
 @Composable
 private fun ShutterButton(state: CameraUiState, controller: CameraController, permitted: Boolean, modifier: Modifier = Modifier) {
+    val description = stringResource(R.string.shutter)
     Box(
         modifier.size(64.dp).border(4.dp, Color.White, CircleShape).padding(6.dp)
             .background(if (state.capturing) Color.Gray else Color.White, CircleShape)
             .clickable(enabled = permitted && !state.capturing) { controller.capture() }
-            .semantics { contentDescription = "シャッター" },
+            .semantics { contentDescription = description },
     )
 }
 
@@ -583,7 +673,7 @@ private fun FlipButton(state: CameraUiState, controller: CameraController, size:
             .clickable(enabled = !state.capturing) { controller.selectLens(target.id) },
         contentAlignment = Alignment.Center,
     ) {
-        Text(if (target.front) "前面へ" else "背面へ", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+        Text(stringResource(if (target.front) R.string.to_front else R.string.to_back), color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold,
             maxLines = 1, softWrap = false)
     }
 }
@@ -616,14 +706,15 @@ private fun LensSelector(state: CameraUiState, controller: CameraController, mod
     }
 }
 
+@Composable
 private fun valueText(control: Control, state: CameraUiState): String {
     val caps = state.capabilities
     return when {
         control.isAvailable(caps) -> manualText(control, state.manual)
         // カメラを開くまでは、対応しているかわからない
         state.lensId == null -> "--"
-        control == Control.FOCUS && caps.fixedFocus -> "固定"
-        else -> "非対応"
+        control == Control.FOCUS && caps.fixedFocus -> stringResource(R.string.fixed)
+        else -> stringResource(R.string.unsupported)
     }
 }
 
@@ -706,7 +797,7 @@ private fun GroupDial(
                 val coarse = corner == Corner.LEFT
                 val nearest = caps.minFocusDiopters.coerceAtLeast(0.01f)
                 ArcDial(
-                    corner, radius, if (coarse) "ピント 大まか" else "ピント 細かく", text,
+                    corner, radius, stringResource(if (coarse) R.string.focus_coarse else R.string.focus_fine), text,
                     (1 - (m.focus ?: 0f) / nearest).toDouble().coerceIn(0.0, 1.0),
                     { controller.setFocus((nearest * (1 - it)).toFloat()) },
                     0.0..1.0, tickInterval = if (coarse) 0.02 else 0.005, degreesPerTick = if (coarse) 4.0 else 6.5,
@@ -731,15 +822,16 @@ private fun distanceLabel(diopters: Double): String {
 }
 
 /** F 値と露出値（EV） */
+@Composable
 private fun infoItems(state: CameraUiState): List<Pair<String, String>> {
     val m = state.manual
     val aperture = state.capabilities.aperture
     val settings = if (m.shutter != null && m.iso != null) ExposureScale.settingsEV(aperture, m.shutter, m.iso) else null
     val scene = state.meter?.takeIf { !it.crushed }?.let { reading -> settings?.plus(reading.offset) }
     return listOf(
-        "F値（固定）" to if (aperture > 0) "f/%.2g".format(aperture) else "--",
-        "設定 EV" to (settings?.let { "%.1f".format(it) } ?: "--"),
-        "被写体 EV" to (scene?.let { "%.1f".format(it) } ?: "--"),
+        stringResource(R.string.aperture) to if (aperture > 0) "f/%.2g".format(aperture) else "--",
+        stringResource(R.string.set_ev) to (settings?.let { "%.1f".format(it) } ?: "--"),
+        stringResource(R.string.scene_ev) to (scene?.let { "%.1f".format(it) } ?: "--"),
     )
 }
 
@@ -796,12 +888,19 @@ private fun ExposureMeter(reading: MeterReading?, mode: MeterMode, onModeClick: 
         Column(modifier.height(40.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    when { offset == null -> "測光中"; correct -> "適正"; value > 0 -> "明るい"; else -> "暗い" },
+                    stringResource(
+                        when {
+                            offset == null -> R.string.measuring
+                            correct -> R.string.correct
+                            value > 0 -> R.string.bright
+                            else -> R.string.dark
+                        },
+                    ),
                     color = color, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, lineHeight = 12.sp,
                 )
                 Spacer(Modifier.size(4.dp))
                 Text(
-                    mode.title,
+                    stringResource(mode.shortTitle),
                     color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold, lineHeight = 11.sp,
                     modifier = Modifier
                         .background(Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
@@ -812,7 +911,7 @@ private fun ExposureMeter(reading: MeterReading?, mode: MeterMode, onModeClick: 
             Text(
                 when {
                     reading == null -> "--"
-                    reading.crushed || reading.clipped -> reading.offsetText
+                    reading.crushed || reading.clipped -> reading.offsetText(LocalContext.current.resources)
                     correct -> "±0.0"
                     else -> "%+.1f".format(value)
                 },
@@ -858,7 +957,8 @@ private fun ExposureMeter(reading: MeterReading?, mode: MeterMode, onModeClick: 
 
 /** プレビューに重ねる印：測っている点（何段明るいかとゾーン）か色を比べる点と、ピントを合わせた所の枠 */
 @Composable
-private fun PreviewMarks(state: CameraUiState, controller: CameraController, comparing: Boolean) {
+private fun PreviewMarks(state: CameraUiState, controller: CameraController, comparing: Boolean, focusing: Boolean) {
+    val resources = LocalContext.current.resources
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val density = LocalDensity.current
         val widthPx = with(density) { maxWidth.toPx() }
@@ -873,7 +973,8 @@ private fun PreviewMarks(state: CameraUiState, controller: CameraController, com
             Box(
                 Modifier.offset { position(state.colorPoint, ring) }.size(26.dp).border(2.dp, Color.White, CircleShape),
             )
-        } else if (meterPoint != null) {
+        } else if (meterPoint != null && !focusing) {
+            // ピントの枠を出しているあいだは、重なって見にくいので出さない
             val ring = with(density) { 22.dp.toPx() }
             Box(
                 Modifier.offset { position(meterPoint, ring) }.size(22.dp)
@@ -895,9 +996,9 @@ private fun PreviewMarks(state: CameraUiState, controller: CameraController, com
                 verticalArrangement = Arrangement.Center,
             ) {
                 val color = if (warn) Color.Red else Color.White
-                Text(reading?.offsetText ?: "--", color = color, fontSize = 13.sp, lineHeight = 15.sp,
+                Text(reading?.offsetText(resources) ?: "--", color = color, fontSize = 13.sp, lineHeight = 15.sp,
                     fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-                Text(reading?.zoneText ?: " ", color = color, fontSize = 9.sp, lineHeight = 11.sp,
+                Text(reading?.zoneText(resources) ?: " ", color = color, fontSize = 9.sp, lineHeight = 11.sp,
                     fontWeight = FontWeight.SemiBold)
             }
         }

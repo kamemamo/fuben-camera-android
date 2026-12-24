@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -59,26 +60,26 @@ fun GrayComparison(sample: ColorSample?, onMatch: () -> Unit, modifier: Modifier
         // 比べられないときの理由
         val problem = when {
             sample == null -> null
-            sample.tooBright -> "明るすぎて\n比べられません"
-            sample.tooDark -> "暗すぎて\n比べられません"
+            sample.tooBright -> R.string.compare_too_bright
+            sample.tooDark -> R.string.compare_too_dark
             else -> null
         }
         if (problem != null) {
             Box(Modifier.fillMaxWidth().height(55.dp), contentAlignment = Alignment.Center) {
-                Text(problem, color = Color.White, fontSize = 11.sp, lineHeight = 15.sp,
+                Text(stringResource(problem), color = Color.White, fontSize = 11.sp, lineHeight = 15.sp,
                     fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
             }
         } else {
-            CastBar(sample?.warmth, "青", Color(0xFF0A84FF), "黄", Color.Yellow)
-            CastBar(sample?.magenta, "緑", Color.Green, "マゼンタ", Magenta)
+            CastBar(sample?.warmth, stringResource(R.string.blue), Color(0xFF0A84FF), stringResource(R.string.yellow), Color.Yellow)
+            CastBar(sample?.magenta, stringResource(R.string.green), Color.Green, stringResource(R.string.magenta), Magenta)
         }
         Box(
             Modifier.fillMaxWidth().height(32.dp).alpha(if (usable) 1f else 0.4f)
                 .background(Color.White.copy(alpha = 0.18f), RoundedCornerShape(6.dp))
-                .clickable(enabled = usable, onClickLabel = "丸の所を白にする", onClick = onMatch),
+                .clickable(enabled = usable, onClickLabel = stringResource(R.string.match_description), onClick = onMatch),
             contentAlignment = Alignment.Center,
         ) {
-            Text("合わせる", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text(stringResource(R.string.match), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
         }
     }
 }
@@ -87,8 +88,9 @@ fun GrayComparison(sample: ColorSample?, onMatch: () -> Unit, modifier: Modifier
 @Composable
 private fun Chips(sample: ColorSample?) {
     val empty = Color.White.copy(alpha = 0.15f)
+    val description = description(sample)
     Column(
-        Modifier.clearAndSetSemantics { contentDescription = description(sample) },
+        Modifier.clearAndSetSemantics { contentDescription = description },
         verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         Row(Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(6.dp))) {
@@ -96,21 +98,23 @@ private fun Chips(sample: ColorSample?) {
             Box(Modifier.weight(1f).fillMaxHeight().background(sample?.gray?.coerceIn(0f, 1f)?.let { Color(it, it, it) } ?: empty))
         }
         Row(Modifier.fillMaxWidth()) {
-            for (name in listOf("写った色", "グレー")) {
-                Text(name, Modifier.weight(1f), color = Color.White.copy(alpha = 0.8f), fontSize = 10.sp,
+            for (name in listOf(R.string.captured_color, R.string.gray)) {
+                Text(stringResource(name), Modifier.weight(1f), color = Color.White.copy(alpha = 0.8f), fontSize = 10.sp,
                     lineHeight = 12.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
             }
         }
     }
 }
 
+@Composable
 private fun description(sample: ColorSample?): String {
-    if (sample == null || !sample.usable) return "写った色とグレーの比較"
-    val parts = buildList {
-        if (abs(sample.warmth) >= ColorSample.TOLERANCE) add(if (sample.warmth > 0) "黄に寄り" else "青に寄り")
-        if (abs(sample.magenta) >= ColorSample.TOLERANCE) add(if (sample.magenta > 0) "マゼンタに寄り" else "緑に寄り")
-    }
-    return "写った色はグレーと比べて " + if (parts.isEmpty()) "偏りなし" else parts.joinToString("、")
+    if (sample == null || !sample.usable) return stringResource(R.string.comparison)
+    val casts = buildList {
+        if (abs(sample.warmth) >= ColorSample.TOLERANCE) add(if (sample.warmth > 0) R.string.leans_yellow else R.string.leans_blue)
+        if (abs(sample.magenta) >= ColorSample.TOLERANCE) add(if (sample.magenta > 0) R.string.leans_magenta else R.string.leans_green)
+    }.ifEmpty { listOf(R.string.no_cast) }
+    val text = casts.map { stringResource(it) }.joinToString(stringResource(R.string.list_separator))
+    return stringResource(R.string.comparison_result, text)
 }
 
 /** 色の偏りを左右の位置で出すバー（端が 1 段）。真ん中なら偏りなし（緑の印になる） */
