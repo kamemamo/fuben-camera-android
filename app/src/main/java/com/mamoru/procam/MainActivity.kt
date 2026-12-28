@@ -56,8 +56,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -69,8 +72,11 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -209,6 +215,9 @@ private enum class ControlGroup(
     }
 }
 
+/** ボタンや短い知らせの下地。角の丸みをアプリ全体でそろえる（シャッターだけは丸のまま） */
+val ControlShape = RoundedCornerShape(7.dp)
+
 /** 縦向きで、上のバーの高さ */
 private val TOP_BAR = 40.dp
 
@@ -291,7 +300,7 @@ private fun CameraScreen(
                 .padding(top = 8.dp)
             // 左：いまの明るさ、何を動かすか
             Column(side.align(Alignment.TopStart), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                ExposureMeter(state.meter, state.meterMode, controller::cycleMeterMode, compact = true)
+                ExposureMeter(state.meter, state.meterMode, controller::cycleMeterMode, compact = true, meterHeight = 44.dp)
                 picker(Modifier.fillMaxWidth())
                 Spacer(Modifier.weight(1f))
                 ValueLabel(group, Corner.LEFT, state, Modifier.padding(start = 8.dp))
@@ -320,7 +329,10 @@ private fun CameraScreen(
                 SettingsMenu(state, controller)
             }
             Column(Modifier.fillMaxWidth().padding(top = TOP_BAR + previewHeight + 2.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                ExposureMeter(state.meter, state.meterMode, controller::cycleMeterMode)
+                // 円弧の上に余裕のある画面では、そのぶんバーを太くし、段の間隔を広げる
+                val roomy = (screenHeight - TOP_BAR - previewHeight - radius - PANEL_HEADER).coerceIn(0.dp, 8.dp)
+                ExposureMeter(state.meter, state.meterMode, controller::cycleMeterMode, meterHeight = 40.dp + roomy / 2)
+                Spacer(Modifier.height(roomy / 2))
                 picker(Modifier.width(228.dp))
             }
             Row(
@@ -466,7 +478,7 @@ fun ToastText(text: String, modifier: Modifier = Modifier) {
     Text(
         text, color = Color.White, fontSize = 13.sp, lineHeight = 18.sp, textAlign = TextAlign.Center,
         modifier = modifier.padding(horizontal = 20.dp)
-            .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(18.dp))
+            .background(Color.Black.copy(alpha = 0.7f), ControlShape)
             .padding(horizontal = 14.dp, vertical = 8.dp),
     )
 }
@@ -477,7 +489,7 @@ private fun PermissionNeeded(modifier: Modifier) {
     val context = LocalContext.current
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text(stringResource(R.string.permission_needed), color = Color.White)
-        PillButton(stringResource(R.string.open_settings), {
+        LabelButton(stringResource(R.string.open_settings), {
             context.startActivity(
                 Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)),
             )
@@ -528,7 +540,7 @@ private fun GroupPicker(group: ControlGroup, short: Boolean, modifier: Modifier,
                 fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center,
                 maxLines = 1, softWrap = false,
                 modifier = Modifier.weight(1f)
-                    .background(if (chosen) Color.White.copy(alpha = 0.18f) else Color.Transparent, RoundedCornerShape(50))
+                    .background(if (chosen) Color.White.copy(alpha = 0.18f) else Color.Transparent, ControlShape)
                     .selectable(selected = chosen, role = Role.Tab) { if (!chosen) onSelect(item) }
                     .padding(vertical = 4.dp),
             )
@@ -561,9 +573,9 @@ private fun ValueLabel(group: ControlGroup, corner: Corner, state: CameraUiState
     }
 }
 
-/** 上のバーなどに置く、丸い地のボタン */
+/** 上のバーなどに置く、文字のボタン */
 @Composable
-private fun PillButton(
+private fun LabelButton(
     text: String, onClick: () -> Unit, modifier: Modifier = Modifier,
     enabled: Boolean = true, highlighted: Boolean = false, fontSize: TextUnit = 12.sp,
 ) {
@@ -572,7 +584,7 @@ private fun PillButton(
         color = if (highlighted) Color.Black else Color.White,
         fontSize = fontSize, fontWeight = FontWeight.Bold, maxLines = 1,
         modifier = modifier
-            .background(if (highlighted) Color.Yellow else Color.White.copy(alpha = 0.15f), RoundedCornerShape(50))
+            .background(if (highlighted) Color.Yellow else Color.White.copy(alpha = 0.15f), ControlShape)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 5.dp),
     )
@@ -582,7 +594,7 @@ private fun PillButton(
 @Composable
 private fun FormatButton(state: CameraUiState, controller: CameraController, fontSize: TextUnit) {
     val all = CaptureFormat.entries
-    PillButton(
+    LabelButton(
         state.format.title, { controller.setFormat(all[(all.indexOf(state.format) + 1) % all.size]) },
         highlighted = state.format.raw, fontSize = fontSize,
     )
@@ -593,7 +605,7 @@ private fun FormatButton(state: CameraUiState, controller: CameraController, fon
 private fun SettingsMenu(state: CameraUiState, controller: CameraController) {
     var open by remember { mutableStateOf(false) }
     Box {
-        PillButton(stringResource(R.string.settings), { open = true })
+        LabelButton(stringResource(R.string.settings), { open = true })
         DropdownMenu(open, { open = false }, Modifier.background(Color(0xFF2C2C2E))) {
             @Composable
             fun item(title: String, checked: Boolean, onClick: () -> Unit) {
@@ -633,7 +645,7 @@ private fun LastPhotoButton(
     val photo = state.lastPhoto
     val view = photo != null || state.savesInFlight > 0
     val description = stringResource(if (view) R.string.view_last_photo else R.string.open_gallery)
-    val button = modifier.size(size.dp).clip(RoundedCornerShape(6.dp)).background(Color.White.copy(alpha = 0.12f))
+    val button = modifier.size(size.dp).clip(ControlShape).background(Color.White.copy(alpha = 0.12f))
         .clickable {
             if (view) return@clickable onView()
             try {
@@ -669,11 +681,11 @@ private fun FlipButton(state: CameraUiState, controller: CameraController, size:
     val target = state.lenses.firstOrNull { current != null && it.front != current.front }
     if (target == null) return
     Box(
-        modifier.size(size.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.12f))
+        modifier.size(size.dp).clip(ControlShape).background(Color.White.copy(alpha = 0.12f))
             .clickable(enabled = !state.capturing) { controller.selectLens(target.id) },
         contentAlignment = Alignment.Center,
     ) {
-        Text(stringResource(if (target.front) R.string.to_front else R.string.to_back), color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+        Text(stringResource(if (target.front) R.string.to_front else R.string.to_back), color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold,
             maxLines = 1, softWrap = false)
     }
 }
@@ -685,14 +697,15 @@ private fun LensSelector(state: CameraUiState, controller: CameraController, mod
     val lenses = state.lenses.filter { it.front == current.front }
     if (lenses.size < 2) return
     Row(
-        modifier.background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(50)).padding(4.dp),
+        // 余白のぶん丸みを足すと、内側のボタンの角と平行に見える
+        modifier.background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(11.dp)).padding(4.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         lenses.forEach { lens ->
             val selected = lens.id == current.id
             Box(
                 Modifier.size(38.dp)
-                    .background(if (selected) Color.White.copy(alpha = 0.25f) else Color.Transparent, CircleShape)
+                    .background(if (selected) Color.White.copy(alpha = 0.25f) else Color.Transparent, ControlShape)
                     .clickable(enabled = !selected && !state.capturing) { controller.selectLens(lens.id) },
                 contentAlignment = Alignment.Center,
             ) {
@@ -872,85 +885,140 @@ private fun HistogramView(histogram: Histogram, modifier: Modifier = Modifier) {
     }
 }
 
-/** 露出計（−3〜+3 EV）。18% グレーに写る明るさが 0。測り方のボタンを押すと次の測り方にする */
+/**
+ * 露出計（−3〜+3 EV）。18% グレーに写る明るさが 0。測り方のボタンを押すと次の測り方にする。
+ * 適正からのずれの数字は、バーの中の、塗っていない側に出す。
+ * [meterHeight] はバーと目盛りを合わせた高さ（40dp 以上）。高くしたぶんだけ、バーと数字が大きくなる
+ */
 @Composable
-private fun ExposureMeter(reading: MeterReading?, mode: MeterMode, onModeClick: () -> Unit, compact: Boolean = false) {
-    val offset = reading?.offset
-    val value = offset ?: 0f
+private fun ExposureMeter(
+    reading: MeterReading?, mode: MeterMode, onModeClick: () -> Unit, compact: Boolean = false, meterHeight: Dp = 40.dp,
+) {
+    if (compact) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            MeterModeButton(mode, onModeClick, Modifier.padding(start = 8.dp))
+            MeterBar(reading, Modifier.fillMaxWidth().height(meterHeight))
+        }
+    } else {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
+        ) {
+            MeterModeButton(mode, onModeClick)
+            MeterBar(reading, Modifier.weight(1f).height(meterHeight))
+        }
+    }
+}
+
+/** 押すたびに名前の長さが変わっても、大きさと位置が変わらないように、大きさを決めておく */
+@Composable
+private fun MeterModeButton(mode: MeterMode, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    Box(
+        modifier.size(width = 74.dp, height = 34.dp).clip(ControlShape).background(Color.White.copy(alpha = 0.18f))
+            .clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(stringResource(mode.shortTitle), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+            maxLines = 1, softWrap = false)
+    }
+}
+
+@Composable
+private fun MeterBar(reading: MeterReading?, modifier: Modifier) {
+    val value = reading?.offset ?: 0f
     val correct = abs(value) < 1f / 6
     val over = abs(value) > 3
     val color = when {
+        reading == null -> Color.White.copy(alpha = 0.6f)
         correct -> Color(0xFF34C759)
-        over -> Color.Red
+        // 暗い地の上でも数字を読めるように、少し明るい赤にする
+        over -> Color(0xFFFF453A)
         else -> Color.Yellow
     }
-    val numbers = @Composable { modifier: Modifier ->
-        Column(modifier.height(40.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    stringResource(
-                        when {
-                            offset == null -> R.string.measuring
-                            correct -> R.string.correct
-                            value > 0 -> R.string.bright
-                            else -> R.string.dark
-                        },
-                    ),
-                    color = color, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, lineHeight = 12.sp,
-                )
-                Spacer(Modifier.size(4.dp))
-                Text(
-                    stringResource(mode.shortTitle),
-                    color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold, lineHeight = 11.sp,
-                    modifier = Modifier
-                        .background(Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
-                        .clickable(onClick = onModeClick)
-                        .padding(horizontal = 6.dp, vertical = 1.dp),
-                )
-            }
-            Text(
-                when {
-                    reading == null -> "--"
-                    reading.crushed || reading.clipped -> reading.offsetText(LocalContext.current.resources)
-                    correct -> "±0.0"
-                    else -> "%+.1f".format(value)
-                },
-                color = color, fontSize = 20.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold,
-                lineHeight = 24.sp,
-            )
-        }
+    val number = when {
+        reading == null -> "--"
+        reading.crushed || reading.clipped -> reading.offsetText(LocalContext.current.resources)
+        correct -> "±0.0"
+        else -> "%+.1f".format(value)
     }
-    val bar = @Composable { modifier: Modifier ->
-        Canvas(modifier.height(28.dp)) {
-            val inset = 12.dp.toPx()
-            val width = size.width - inset * 2
-            fun x(v: Float) = inset + (v + 3f) / 6f * width
-            val top = 3.dp.toPx()
-            val bar = 12.dp.toPx()
-            drawRoundRect(Color.White.copy(alpha = 0.14f), topLeft = Offset(inset, top),
-                size = androidx.compose.ui.geometry.Size(width, bar))
-            val clamped = value.coerceIn(-3f, 3f)
-            val left = minOf(x(0f), x(clamped))
-            drawRect(color, topLeft = Offset(left, top),
-                size = androidx.compose.ui.geometry.Size(maxOf(abs(x(clamped) - x(0f)), 3f), bar))
-            for (i in -9..9) {
-                val major = i % 3 == 0
-                val tx = x(i / 3f)
-                drawLine(Color.White.copy(alpha = if (major) 0.9f else 0.45f), Offset(tx, top + bar + 2),
-                    Offset(tx, top + bar + if (major) 10 else 6), strokeWidth = if (i == 0) 3f else 2f)
+    // 画面ではバーの向きと色で見分ける。読み上げには言葉を付ける
+    val description = stringResource(
+        when {
+            reading == null -> R.string.measuring
+            correct -> R.string.correct
+            value > 0 -> R.string.bright
+            else -> R.string.dark
+        },
+    ) + " $number EV"
+    val measurer = rememberTextMeasurer()
+    Canvas(modifier.semantics { contentDescription = description }) {
+        // 端の目盛りの数字と、範囲を超えたときの矢印が入る余白
+        val inset = 12.dp.toPx()
+        val width = size.width - inset * 2
+        fun x(v: Float) = inset + (v + 3f) / 6f * width
+        val zero = x(0f)
+
+        // 帯。適正なら全体を緑にして、ひと目でわかるようにする
+        val top = 3.dp.toPx()
+        val bar = size.height - 24.dp.toPx()
+        val middle = top + bar / 2
+        val inTune = reading != null && correct
+        drawRoundRect(if (inTune) color.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.14f),
+            topLeft = Offset(inset, top), size = Size(width, bar), cornerRadius = CornerRadius(4.dp.toPx()))
+
+        // 0 から現在値までを塗る
+        if (!correct) {
+            val end = x(value.coerceIn(-3f, 3f))
+            drawRoundRect(color, topLeft = Offset(minOf(zero, end), top), size = Size(abs(end - zero), bar),
+                cornerRadius = CornerRadius(3.dp.toPx()))
+        }
+
+        // 範囲を超えたら端に矢印
+        if (over) {
+            val direction = if (value > 0) 1 else -1
+            val edge = x(3f * direction) + 2.dp.toPx() * direction
+            drawPath(Path().apply {
+                moveTo(edge, middle - 8.dp.toPx())
+                lineTo(edge + 9.dp.toPx() * direction, middle)
+                lineTo(edge, middle + 8.dp.toPx())
+                close()
+            }, color)
+        }
+
+        // 数字：適正なら真ん中、ずれていれば塗っていない側の、0 の線のそば。
+        // 帯の高さに合わせるので、端末の文字の大きさの設定には合わせない（dp から決める）
+        val gap = 7.dp.toPx()
+        fun measure(fontSize: Float) = measurer.measure(number, TextStyle(color = color, fontSize = fontSize.toSp(),
+            fontFamily = if (reading?.crushed == true) null else FontFamily.Monospace, fontWeight = FontWeight.Bold),
+            softWrap = false, maxLines = 1)
+        var text = measure(bar * 0.75f)
+        // 「暗すぎ」などの長い言葉は、バーの半分に収まるように縮める
+        val room = width / 2 - gap - 2.dp.toPx()
+        if (text.size.width > room) text = measure(bar * 0.75f * room / text.size.width)
+        val left = when {
+            correct -> zero - text.size.width / 2
+            value > 0 -> zero - gap - text.size.width
+            else -> zero + gap
+        }
+        drawText(text, topLeft = Offset(left, middle - text.size.height / 2))
+        // 0（適正）の線を帯の上にも引く
+        if (!correct) drawLine(Color.White, Offset(zero, 0f), Offset(zero, top + bar + 1.dp.toPx()), strokeWidth = 2.dp.toPx())
+
+        // 目盛り（1/3 段ごと、1 段ごとに長く）と数字
+        val tickTop = top + bar + 2.dp.toPx()
+        for (i in -9..9) {
+            val major = i % 3 == 0
+            val tx = x(i / 3f)
+            drawLine(Color.White.copy(alpha = if (major) 0.9f else 0.45f), Offset(tx, tickTop),
+                Offset(tx, tickTop + (if (major) 6 else 3).dp.toPx()), strokeWidth = (if (i == 0) 2 else 1).dp.toPx())
+            if (major) {
+                val label = measurer.measure(
+                    if (i == 0) "0" else "%+d".format(i / 3),
+                    TextStyle(color = Color.White.copy(alpha = 0.85f), fontSize = 11.dp.toSp(), fontFamily = FontFamily.Monospace,
+                        fontWeight = if (i == 0) FontWeight.Bold else FontWeight.Medium),
+                )
+                drawText(label, topLeft = Offset(tx - label.size.width / 2, tickTop + 13.dp.toPx() - label.size.height / 2))
             }
-            drawLine(Color.White, Offset(x(0f), top - 3), Offset(x(0f), top + bar + 1), strokeWidth = 4f)
-        }
-    }
-    if (compact) {
-        Column(Modifier.fillMaxWidth()) {
-            numbers(Modifier.fillMaxWidth().padding(horizontal = 8.dp))
-            bar(Modifier.fillMaxWidth())
-        }
-    } else {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-            numbers(Modifier.width(112.dp))
-            bar(Modifier.weight(1f))
         }
     }
 }

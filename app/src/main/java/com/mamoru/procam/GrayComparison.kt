@@ -75,7 +75,7 @@ fun GrayComparison(sample: ColorSample?, onMatch: () -> Unit, modifier: Modifier
         }
         Box(
             Modifier.fillMaxWidth().height(32.dp).alpha(if (usable) 1f else 0.4f)
-                .background(Color.White.copy(alpha = 0.18f), RoundedCornerShape(6.dp))
+                .background(Color.White.copy(alpha = 0.18f), ControlShape)
                 .clickable(enabled = usable, onClickLabel = stringResource(R.string.match_description), onClick = onMatch),
             contentAlignment = Alignment.Center,
         ) {
